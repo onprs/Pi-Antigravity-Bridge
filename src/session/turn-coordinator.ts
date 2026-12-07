@@ -563,8 +563,21 @@ export class TurnCoordinator {
 			usedTokens: ledger?.usedTokens,
 			windowSize: ledger?.windowSize,
 			backendCompactedRecently: ledger?.backendCompactedRecently,
+			activeTurn: Boolean(
+				ledger && (ledger.activePump || ledger.parkedCalls.size > 0 || ledger.inFlightPrompt),
+			),
 			runningBackgroundTasks: this.backgroundTasks.listRunning().length,
 		};
+	}
+
+	/** 解析当前会话中需同步观测窗口的 Antigravity 物理模型对象（兼容虚拟模型路由场景） */
+	private resolvePhysicalAgyCatalogModel(modelId: string | undefined): Model<Api> | undefined {
+		if (!modelId) return undefined;
+		const activeModel = this.activeContext?.model;
+		if (activeModel?.provider === ANTIGRAVITY_PROVIDER_ID && activeModel.id === modelId) {
+			return activeModel;
+		}
+		return this.activeContext?.modelRegistry?.find?.(ANTIGRAVITY_PROVIDER_ID, modelId);
 	}
 
 	/** 用户主动取消某个正在执行的 AGY 原生会话 */
@@ -665,10 +678,15 @@ export class TurnCoordinator {
 			ledger.syncedTranscriptDigest = computeTranscriptDigest(messagesSnapshot);
 		}
 
+		const checkpointModel =
+			this.resolvePhysicalAgyCatalogModel(ledger.lastSelectedModelId) ??
+			(this.activeContext?.model?.provider === ANTIGRAVITY_PROVIDER_ID
+				? this.activeContext.model
+				: undefined);
 		await this.syncBackendCheckpointIfDetected(
 			ledger,
 			messagesSnapshot,
-			this.activeContext?.model,
+			checkpointModel,
 			ledger.usedTokens,
 			true,
 		);
@@ -953,12 +971,12 @@ export class TurnCoordinator {
 				if (targetModelId) {
 					recordObservedContextWindow(targetModelId, reportedSize);
 				}
+				const catalogModel = this.resolvePhysicalAgyCatalogModel(targetModelId);
 				if (
-					activeModel &&
-					activeModel.provider === ANTIGRAVITY_PROVIDER_ID &&
-					(!ledger.lastSelectedModelId || activeModel.id === ledger.lastSelectedModelId)
+					catalogModel &&
+					(!ledger.lastSelectedModelId || catalogModel.id === ledger.lastSelectedModelId)
 				) {
-					activeModel.contextWindow = resolveAgyContextWindow(activeModel.id, reportedSize);
+					catalogModel.contextWindow = resolveAgyContextWindow(catalogModel.id, reportedSize);
 				}
 			}
 			updateAntigravityStatusBar(
@@ -3585,6 +3603,11 @@ export class TurnCoordinator {
 		ledger.activePump = pump;
 		const { sessionId, prompt } = payload;
 		this.startTrackedSessionPrompt(ledger, pump, { sessionId, prompt });
+		updateAntigravityStatusBar(
+			this.activeContext,
+			this.currentConfig,
+			this.getTelemetrySnapshot(ledger.piSessionKey),
+		);
 		if (options?.onResponse) {
 			// 轨迹库可能直到收到 prompt 才出现。本地载荷先暂存到观测结束。
 			pump.awaitingUpstreamTelemetry = true;
@@ -3665,15 +3688,11 @@ export class TurnCoordinator {
 			);
 			if (learned !== undefined) {
 				model.contextWindow = resolveAgyContextWindow(model.id, model.contextWindow);
-				const activeModel = this.activeContext?.model;
-				if (
-					activeModel &&
-					activeModel.provider === ANTIGRAVITY_PROVIDER_ID &&
-					activeModel.id === model.id
-				) {
-					activeModel.contextWindow = resolveAgyContextWindow(
-						activeModel.id,
-						activeModel.contextWindow,
+				const catalogModel = this.resolvePhysicalAgyCatalogModel(model.id);
+				if (catalogModel) {
+					catalogModel.contextWindow = resolveAgyContextWindow(
+						catalogModel.id,
+						catalogModel.contextWindow,
 					);
 				}
 			}

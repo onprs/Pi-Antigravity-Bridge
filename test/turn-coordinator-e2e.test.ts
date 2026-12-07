@@ -14,6 +14,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { AcpProcessManager } from "../src/acp/process-manager.ts";
+import { getObservedCheckpointCeiling } from "../src/catalog/model-discovery.ts";
 import { DEFAULT_BRIDGE_CONFIG, type BridgeConfig } from "../src/config.ts";
 import { estimateStepTokens } from "../src/session/reconcile.ts";
 import { TurnCoordinator } from "../src/session/turn-coordinator.ts";
@@ -28,10 +29,16 @@ import {
  */
 function writeMockAgyExecutable(
 	dir: string,
-	options?: { seedTemplateDbOnNew?: boolean; incompleteFirstDb?: boolean; lazyConversationDb?: boolean },
+	options?: {
+		seedTemplateDbOnNew?: boolean;
+		incompleteFirstDb?: boolean;
+		lazyConversationDb?: boolean;
+		extraAvailableModels?: Array<{ modelId: string; name: string }>;
+	},
 ): string {
 	const scriptPath = path.join(dir, "mock-agy.mjs");
 	const seedTemplateDbOnNew = Boolean(options?.seedTemplateDbOnNew);
+	const extraAvailableModelsJson = JSON.stringify(options?.extraAvailableModels ?? []);
 	const scriptSource = `#!/usr/bin/env node
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -152,7 +159,7 @@ rl.on("line", async (line) => {
       id: msg.id,
       result: {
         sessionId,
-        models: { availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }] },
+        models: { availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }, ...${extraAvailableModelsJson}] },
         configOptions: [
           { id: "model", name: "Model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
           { id: "thought_level", name: "Thinking", type: "select", currentValue: "high", options: [{ value: "high", name: "High" }] },
@@ -222,7 +229,7 @@ rl.on("line", async (line) => {
       id: msg.id,
       result: {
         sessionId: resumeSid,
-        models: { availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }] },
+        models: { availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }, ...${extraAvailableModelsJson}] },
         configOptions: [
           { id: "model", name: "Model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
           { id: "thought_level", name: "Thinking", type: "select", currentValue: "high", options: [{ value: "high", name: "High" }] },
@@ -345,6 +352,51 @@ rl.on("line", async (line) => {
         params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "LOADED_TOOLS=" + names + ";RESUMES=" + (sess.resumeCount || 0) } } }
       });
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (lastBlockText.includes("TRIGGER_HYBRID_NATIVE_BASH") && isModeA && sess) {
+      sess.inFlightPromptId = msg.id;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "native_bash_hybrid_1",
+            name: "run_command",
+            title: "Run git status -sb",
+            kind: "execute",
+            status: "pending",
+            rawInput: { CommandLine: "git status -sb" }
+          }
+        }
+      });
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "native_bash_hybrid_1",
+              name: "run_command",
+              title: "Run git status -sb",
+              status: "completed",
+              content: [{ type: "content", content: { type: "text", text: "HYBRID_BASH_OK" } }]
+            }
+          }
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "GEMINI_HYBRID_DONE" } } }
+        });
+        sess.inFlightPromptId = undefined;
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 30 } } });
+      }, 25);
       return;
     }
 
@@ -4469,5 +4521,461 @@ it("双仓联调：真实 Pi 对迟建轨迹库逐代计量，无快照时完整
 			session?.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
+	}
+});
+
+it("虚拟路由模型 (router/fusion) 搭配 hybrid 模式端到端：正常执行 agy_bash 且向其他模型隐藏镜像工具声明", {
+	timeout: 20_000,
+}, async (t) => {
+	const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-virtual-hybrid-"));
+	const agentDir = path.join(tmpRoot, "agent");
+	const workspace = path.join(tmpRoot, "workspace");
+	fs.mkdirSync(agentDir);
+	fs.mkdirSync(workspace);
+	fs.writeFileSync(path.join(workspace, "note.txt"), "hello-virtual-hybrid\n", "utf8");
+
+	const recordPath = path.join(tmpRoot, "codex-requests.json");
+	const routerExtPath = path.join(tmpRoot, "virtual-fusion-test-ext.ts");
+	const agyBin = writeMockAgyExecutable(tmpRoot, {
+		seedTemplateDbOnNew: true,
+		extraAvailableModels: [
+			{ modelId: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
+			{ modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+		],
+	});
+
+	const routerExtSource = `import * as fs from "node:fs";
+import { createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+const RECORD_PATH = ${JSON.stringify(recordPath)};
+
+export default function (pi: ExtensionAPI): void {
+	let codexCallCount = 0;
+
+	pi.registerProvider("mock-codex", {
+		baseUrl: "https://mock-codex.invalid/v1",
+		apiKey: "mock-key",
+		api: "openai-responses",
+		models: [
+			{
+				id: "gpt-6.2-sol",
+				name: "GPT 6.2 Sol",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200000,
+				maxTokens: 16000,
+			},
+		],
+		streamSimple(model, context) {
+			const stream = createAssistantMessageEventStream();
+			const declaredToolNames = getCurrentTools(context.messages).map((t) => t.name);
+			const systemPromptText = getCurrentSystemPrompt(context.messages) ?? "";
+			const records = fs.existsSync(RECORD_PATH)
+				? JSON.parse(fs.readFileSync(RECORD_PATH, "utf8"))
+				: [];
+
+			const lastMsg = context.messages[context.messages.length - 1];
+			let content;
+			let stopReason: "stop" | "toolUse";
+			if (lastMsg?.role !== "toolResult") {
+				codexCallCount++;
+				records.push({
+					step: codexCallCount,
+					declaredToolNames,
+					systemPromptText,
+				});
+				fs.writeFileSync(RECORD_PATH, JSON.stringify(records, null, 2), "utf8");
+				content = [
+					{
+						type: "toolCall" as const,
+						id: "codex_read_1",
+						name: "read",
+						arguments: { path: "note.txt" },
+					},
+				];
+				stopReason = "toolUse";
+			} else {
+				const text = lastMsg.content
+					.filter((c) => c.type === "text")
+					.map((c) => c.text)
+					.join("\\n");
+				content = [{ type: "text" as const, text: "CODEX_READ_OK:" + text.trim() }];
+				stopReason = "stop";
+			}
+
+			queueMicrotask(() => {
+				const msg = {
+					role: "assistant" as const,
+					content,
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: {
+						input: 10,
+						output: 5,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 15,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason,
+					timestamp: Date.now(),
+				};
+				stream.push({ type: "start", partial: msg });
+				stream.push({ type: "done", reason: stopReason, message: msg });
+			});
+			return stream;
+		},
+	});
+
+	pi.registerVirtualModel({
+		provider: "router",
+		id: "fusion",
+		name: "Fusion Test Router",
+		thinkingLevels: ["off", "low", "medium", "high"],
+		contextWindow: 200000,
+		maxTokens: 16000,
+		route(request, ctx) {
+			const lastAssistant = [...request.messages].reverse().find((m) => m.role === "assistant");
+			if (request.reason === "continuation" && lastAssistant?.role === "assistant") {
+				const prev = ctx.modelRegistry.find(lastAssistant.provider, lastAssistant.model);
+				if (prev) return { model: prev, thinkingLevel: "high" };
+			}
+			const lastUser = [...request.messages].reverse().find((m) => m.role === "user");
+			const userText =
+				lastUser && typeof lastUser.content === "string"
+					? lastUser.content
+					: Array.isArray(lastUser?.content)
+						? lastUser.content
+								.filter((c) => c.type === "text")
+								.map((c) => c.text)
+								.join("")
+						: "";
+			if (userText.startsWith("ROUTE_TO_CODEX")) {
+				return {
+					model: ctx.modelRegistry.find("mock-codex", "gpt-6.2-sol")!,
+					thinkingLevel: "high",
+				};
+			}
+			if (userText.startsWith("ROUTE_TO_GEMINI_NEON")) {
+				return {
+					model: ctx.modelRegistry.find("antigravity", "gemini-4-neon")!,
+					thinkingLevel: "high",
+				};
+			}
+			return {
+				model: ctx.modelRegistry.find("antigravity", "gemini-4-hydrogen")!,
+				thinkingLevel: "high",
+			};
+		},
+	});
+}
+`;
+	fs.writeFileSync(routerExtPath, routerExtSource, "utf8");
+
+	for (const [key, value] of Object.entries({
+		PI_CODING_AGENT_DIR: agentDir,
+		PI_AGY_BIN: agyBin,
+		PI_AGY_GEMINI_DIR: path.join(tmpRoot, ".gemini"),
+		PI_AGY_TOOL_MODE: "hybrid",
+		PI_AGY_BRIDGE_MCP: "false",
+		PI_AGY_BRIDGE_SKILLS: "false",
+		PI_AGY_BRIDGE_AGENTS_MD: "false",
+	})) {
+		const previous = process.env[key];
+		process.env[key] = value;
+		t.after(() => {
+			if (previous === undefined) delete process.env[key];
+			else process.env[key] = previous;
+		});
+	}
+
+	const { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } =
+		await import("@earendil-works/pi-coding-agent");
+	const settings = SettingsManager.inMemory({
+		defaultTools: ["read", "bash", "edit", "write", "codemode"],
+		compaction: { enabled: false },
+		cacheWarming: "off",
+		retry: { enabled: false },
+	});
+	const errors: string[] = [];
+	const statuses: Array<string | undefined> = [];
+	const loader = new DefaultResourceLoader({
+		cwd: workspace,
+		agentDir,
+		settingsManager: settings,
+		noExtensions: true,
+		noSkills: true,
+		noThemes: true,
+		noContextFiles: true,
+		noPromptTemplates: true,
+		additionalExtensionPaths: [
+			path.resolve(import.meta.dirname, "../src/index.ts"),
+			routerExtPath,
+		],
+	});
+
+	let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
+	try {
+		await loader.reload();
+		assert.deepEqual(loader.getExtensions().errors, []);
+		const runtime = await ModelRuntime.create({
+			authPath: path.join(agentDir, "auth.json"),
+			modelsPath: null,
+			modelsStorePath: path.join(agentDir, "models-store.json"),
+			refreshOnCreate: false,
+			allowModelNetwork: false,
+		});
+		({ session } = await createAgentSession({
+			cwd: workspace,
+			agentDir,
+			resourceLoader: loader,
+			modelRuntime: runtime,
+			model: { ...TEST_MODEL },
+			thinkingLevel: "off",
+			sessionManager: SessionManager.inMemory(workspace),
+			settingsManager: settings,
+		}));
+		await session.bindExtensions({
+			onError: (error) => errors.push(error.error),
+			uiContext: {
+				setStatus: (key: string, text: string | undefined) => {
+					if (key === "antigravity") statuses.push(text);
+				},
+				notify: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setHeader: () => {},
+				setTitle: () => {},
+				setWorkingMessage: () => {},
+				setToolsExpanded: () => {},
+				getToolsExpanded: () => false,
+				select: async () => undefined,
+				confirm: async () => true,
+				input: async () => undefined,
+				editor: async () => undefined,
+				custom: async () => undefined,
+				pasteToEditor: () => {},
+				setEditorText: () => {},
+				getEditorText: () => "",
+				getAllThemes: () => [],
+				getTheme: () => undefined,
+				setTheme: () => ({ success: false }),
+				theme: {} as never,
+				onTerminalInput: () => () => {},
+			} as never,
+		});
+
+		const fusionModel = runtime.getModel("router", "fusion");
+		assert.ok(fusionModel, "应注册 router/fusion 虚拟模型");
+		await session.setModel(fusionModel);
+
+		// 1. 第 1 轮：fusion 路由到 antigravity/gemini-4-hydrogen（hybrid），执行原生命令 -> agy_bash 不得报错 Tool agy_bash not found
+		await session.prompt("TRIGGER_HYBRID_NATIVE_BASH");
+		assert.deepEqual(errors, []);
+		assert.equal(session.getLastAssistantText(), "GEMINI_HYBRID_DONE");
+		const agyBashResult = session.messages.find(
+			(m) => m.role === "toolResult" && m.toolName === "agy_bash",
+		);
+		assert.ok(agyBashResult && agyBashResult.role === "toolResult", "应完成 agy_bash 工具执行");
+		assert.equal(agyBashResult.isError, false);
+		assert.ok(
+			agyBashResult.content.some((c) => c.type === "text" && c.text.includes("HYBRID_BASH_OK")),
+		);
+		assert.equal(statuses[statuses.length - 1], "AGY:hybrid(default)");
+
+		const branchAfterTurn1 = session.sessionManager.getBranch();
+		const anchorsAfterTurn1 = branchAfterTurn1
+			.filter((e) => e.type === "custom" && e.customType === "antigravity-acp-state");
+		assert.equal(anchorsAfterTurn1.length, 1, "虚拟模型路由到 AGY 后应照常持久化会话锚点");
+
+		// 2. 第 2 轮：fusion 路由到 mock-codex/gpt-6.2-sol，不能暴露任何 agy_* 声明，且标准 read 工具正常工作
+		await session.prompt("ROUTE_TO_CODEX");
+		assert.deepEqual(errors, []);
+		assert.equal(session.getLastAssistantText(), "CODEX_READ_OK:hello-virtual-hybrid");
+		const codexRecords = JSON.parse(fs.readFileSync(recordPath, "utf8")) as Array<{
+			declaredToolNames: string[];
+			systemPromptText: string;
+		}>;
+		assert.equal(codexRecords.length, 1);
+		assert.ok(codexRecords[0].declaredToolNames.includes("read"));
+		assert.ok(codexRecords[0].declaredToolNames.includes("bash"));
+		assert.ok(
+			!codexRecords[0].declaredToolNames.some((name) => name.startsWith("agy_")),
+			`非 AGY 模型不应看到 agy_* 工具声明，实际：${codexRecords[0].declaredToolNames.join(",")}`,
+		);
+		assert.ok(
+			!codexRecords[0].systemPromptText.includes("agy_bash"),
+			"系统提示词中不应暴露 agy_bash",
+		);
+		assert.equal(statuses[statuses.length - 1], undefined, "切走至非 AGY 模型后应清除 AGY 状态栏");
+
+		// 3. 第 3 轮：fusion 再次路由回 antigravity/gemini-4-neon（hybrid），继续执行 agy_bash 成功
+		await session.prompt("ROUTE_TO_GEMINI_NEON:TRIGGER_HYBRID_NATIVE_BASH");
+		assert.deepEqual(errors, []);
+		assert.equal(session.getLastAssistantText(), "GEMINI_HYBRID_DONE");
+		const agyBashResults = session.messages.filter(
+			(m) => m.role === "toolResult" && m.toolName === "agy_bash" && !m.isError,
+		);
+		assert.equal(agyBashResults.length, 2);
+		assert.equal(statuses[statuses.length - 1], "AGY:hybrid(default)");
+	} finally {
+		try { await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
+		finally {
+			session?.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	}
+});
+
+it("虚拟路由模型下 persistTurnAnchor 仅向物理 AGY 模型学习 Checkpointer 窗口且恢复空闲会话时即时刷新状态栏", async () => {
+	const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-virtual-ckpt-"));
+	const binPath = writeMockAgyExecutable(tmpRoot, { seedTemplateDbOnNew: true });
+	const cfg: BridgeConfig = {
+		...DEFAULT_BRIDGE_CONFIG,
+		toolMode: "hybrid",
+		agyBin: binPath,
+		geminiDir: path.join(tmpRoot, ".gemini"),
+	};
+	const branchEntries: SessionEntry[] = [];
+	const statuses: Array<string | undefined> = [];
+	const trackingPi = {
+		...createStubPiApi(),
+		appendEntry(customType: string, data: unknown) {
+			branchEntries.push({
+				type: "custom",
+				id: `e-${branchEntries.length + 1}`,
+				parentId: branchEntries.length > 0 ? branchEntries[branchEntries.length - 1].id : null,
+				timestamp: new Date().toISOString(),
+				customType,
+				data,
+			} as SessionEntry);
+		},
+	} as unknown as ExtensionAPI;
+
+	const physicalCatalogModel: Model<"antigravity-acp"> = {
+		...TEST_MODEL,
+		id: "gemini-future-virtual-ckpt",
+		name: "Gemini Future Virtual Ckpt",
+		contextWindow: 1_048_576,
+	};
+	const virtualFusionModel = {
+		id: "fusion",
+		name: "Fusion Router",
+		api: "pi-virtual",
+		provider: "router",
+		baseUrl: "",
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 16_000,
+	} as unknown as Model<any>;
+
+	const coord = new TurnCoordinator(
+		trackingPi,
+		new AcpProcessManager(),
+		new AgyTurnMirrorBroker(),
+		cfg,
+	);
+	coord.setActiveContext({
+		cwd: tmpRoot,
+		hasUI: true,
+		isProjectTrusted: () => true,
+		model: virtualFusionModel,
+		modelRegistry: {
+			find(provider: string, id: string) {
+				if (provider === "antigravity" && id === physicalCatalogModel.id) {
+					return physicalCatalogModel;
+				}
+				return undefined;
+			},
+		},
+		sessionManager: {
+			getSessionId: () => "pi-sess-virtual-ckpt",
+			getBranch: () => branchEntries,
+		},
+		ui: {
+			setStatus(_key: string, text: string | undefined) {
+				statuses.push(text);
+			},
+			notify() {},
+		},
+	} as unknown as ExtensionContext);
+
+	try {
+		const u1: UserMessage = { role: "user", content: "FOLLOWUP_MSG:FIRST", timestamp: 1 };
+		const a1 = await coord
+			.streamSimple(
+				physicalCatalogModel,
+				normalizeContext({ messages: [u1] }),
+				{ sessionId: "pi-sess-virtual-ckpt" },
+			)
+			.result();
+		assert.equal(a1.stopReason, "stop");
+		assert.ok(a1.responseId, "应生成 AGY 会话 ID");
+		assert.equal(statuses[statuses.length - 1], "AGY:hybrid(default)");
+
+		// 模拟中途切换其他模型清除了状态栏后，再次从虚拟模型复用到同一空闲 AGY 会话（不触发 usage_update）
+		statuses.length = 0;
+		const u2: UserMessage = { role: "user", content: "FOLLOWUP_MSG:SECOND", timestamp: 2 };
+		const a2 = await coord
+			.streamSimple(
+				physicalCatalogModel,
+				normalizeContext({ messages: [u1, a1, u2] }),
+				{ sessionId: "pi-sess-virtual-ckpt" },
+			)
+			.result();
+		assert.equal(a2.stopReason, "stop");
+		assert.equal(a2.responseId, a1.responseId, "应复用既有空闲 AGY 会话");
+		assert.ok(
+			statuses.includes("AGY:hybrid(default)"),
+			"startObservedSessionPrompt 应在复用空闲会话时即时恢复 AGY 状态栏",
+		);
+
+		// 在 SQLite 中落盘一条仅在 turn_end/persistTurnAnchor 时才可见的 step_type=23 检查点（触发水位 160,000）
+		const dbPath = path.join(tmpRoot, ".gemini", "antigravity-cli", "conversations", `${a1.responseId}.db`);
+		const encV = (n: number) => {
+			const out: number[] = [];
+			let v = n;
+			while (v >= 0x80) {
+				out.push((v & 0x7f) | 0x80);
+				v = Math.floor(v / 128);
+			}
+			out.push(v);
+			return out;
+		};
+		const mkUsage = (inp: number, cacheRead: number, outp: number) => {
+			const inner = Buffer.from([
+				...encV((2 << 3) | 0), ...encV(inp),
+				...encV((3 << 3) | 0), ...encV(outp),
+				...encV((5 << 3) | 0), ...encV(cacheRead),
+			]);
+			return Buffer.from([...encV((9 << 3) | 2), ...encV(inner.length), ...inner]);
+		};
+		const sumBuf = Buffer.from("<summary>\nVIRTUAL_CKPT_V1\n</summary>", "utf8");
+		const f5 = Buffer.concat([Buffer.from([...encV((5 << 3) | 2), ...encV(sumBuf.length)]), sumBuf]);
+		const ckptPayload = Buffer.concat([Buffer.from([...encV((30 << 3) | 2), ...encV(f5.length)]), f5]);
+		const db = new DatabaseSync(dbPath);
+		const maxRow = db.prepare("SELECT COALESCE(MAX(idx), -1) AS m FROM steps").get() as { m?: number };
+		const baseIdx = (typeof maxRow?.m === "number" ? maxRow.m : -1) + 1;
+		db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 23, 3, ?, ?)").run(
+			baseIdx,
+			ckptPayload,
+			mkUsage(6_000, 154_000, 2_000),
+		);
+		db.close();
+
+		await coord.persistTurnAnchor([u1, a1, u2, a2], "pi-sess-virtual-ckpt");
+
+		assert.equal(virtualFusionModel.contextWindow, 200_000, "虚拟路由模型上下文窗口不应被 Checkpointer 污染");
+		assert.equal(getObservedCheckpointCeiling("fusion"), undefined, "不应以虚拟模型 ID 记录 Checkpointer 触发水位");
+		assert.equal(physicalCatalogModel.contextWindow, 160_000, "物理 AGY 目录模型窗口应被收窄至 160,000");
+		assert.equal(getObservedCheckpointCeiling(physicalCatalogModel.id), 160_000);
+	} finally {
+		await coord.dispose();
+		fs.rmSync(tmpRoot, { recursive: true, force: true });
 	}
 });

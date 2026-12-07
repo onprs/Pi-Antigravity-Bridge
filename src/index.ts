@@ -19,6 +19,7 @@ import {
 	ANTIGRAVITY_PROVIDER_ID,
 	type ChatModelConfig,
 	getSeedModels,
+	isVirtualModelSelection,
 	probeLiveAntigravityCatalog,
 	readCachedCatalog,
 } from "./catalog/model-discovery.ts";
@@ -212,9 +213,15 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
 
 	// 2. 注册模式 A 镜像工具定义与全局渲染器（支持历史回放与 HTML 导出渲染）
-	const mirrorTools = createAgyMirrorToolDefinitions(mirrorBroker, (agySessionId) => {
-		coordinator.cancelAgySessionById(agySessionId);
-	});
+	const mirrorTools = createAgyMirrorToolDefinitions(
+		mirrorBroker,
+		(agySessionId) => {
+			coordinator.cancelAgySessionById(agySessionId);
+		},
+		{
+			shouldHideMirrorDeclarations: () => toolActivation.shouldHideMirrorDeclarations(),
+		},
+	);
 	for (const tool of mirrorTools) {
 		pi.registerTool(tool);
 	}
@@ -303,7 +310,16 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("turn_end", async (event: TurnEndEvent, ctx) => {
-		if (ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID) return;
+		const isAgyModel = ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID;
+		const isAgyAssistantTurn =
+			event.message.role === "assistant" &&
+			event.message.provider === ANTIGRAVITY_PROVIDER_ID;
+		if (!isAgyModel && !isAgyAssistantTurn) {
+			if (isVirtualModelSelection(ctx.model)) {
+				updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
+			}
+			return;
+		}
 		const stopReason = event.message.role === "assistant" ? event.message.stopReason : undefined;
 		if (stopReason === "toolUse") {
 			updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
@@ -339,6 +355,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_tree", (_event, ctx) => {
 		coordinator.setActiveContext(ctx);
+		toolActivation.syncForContext(ctx, coordinator.config);
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 	});
 

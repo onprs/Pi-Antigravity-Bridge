@@ -29,6 +29,12 @@ import {
 export const ANTIGRAVITY_PROVIDER_ID = "antigravity";
 export const ANTIGRAVITY_API_ID = "antigravity-acp";
 export const ANTIGRAVITY_BASE_URL = "acp://antigravity-cli";
+export const VIRTUAL_MODEL_API = "pi-virtual";
+
+/** 判断当前模型是否为 Pi 虚拟路由模型（例如 pi-fusion-router 注册的 router/fusion） */
+export function isVirtualModelSelection(model: { api?: string } | undefined): boolean {
+	return model?.api === VIRTUAL_MODEL_API;
+}
 
 const EFFORT_SUFFIXES = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type EffortSuffix = (typeof EFFORT_SUFFIXES)[number];

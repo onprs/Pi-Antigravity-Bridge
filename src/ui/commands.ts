@@ -24,6 +24,7 @@ import type {
 import {
 	ANTIGRAVITY_API_ID,
 	ANTIGRAVITY_PROVIDER_ID,
+	isVirtualModelSelection,
 } from "../catalog/model-discovery.ts";
 import {
 	type AgyExecutionMode,
@@ -63,15 +64,23 @@ export class ToolActivationController {
 	private savedUserActiveTools?: string[];
 	private readonly temporarilyInjectedTools = new Set<string>();
 	private lastAppliedMode?: ToolMode;
+	private hideMirrorDeclarations = false;
+	private virtualMirrorActive = false;
 
 	constructor(pi: ExtensionAPI) {
 		this.pi = pi;
 	}
 
+	/** 判断当前是否处于虚拟路由模型下且需对模型请求隐藏镜像工具声明 */
+	shouldHideMirrorDeclarations(): boolean {
+		return this.hideMirrorDeclarations;
+	}
+
 	syncForContext(ctx: ExtensionContext | undefined, config: BridgeConfig): void {
 		const isAgyModel = ctx?.model?.provider === ANTIGRAVITY_PROVIDER_ID;
+		const isVirtualModel = !isAgyModel && isVirtualModelSelection(ctx?.model);
 
-		if (!isAgyModel || config.toolMode === "pi-tools") {
+		if ((!isAgyModel && !isVirtualModel) || config.toolMode === "pi-tools") {
 			this.restoreUserTools();
 			this.lastAppliedMode = isAgyModel ? "pi-tools" : undefined;
 			return;
@@ -87,6 +96,32 @@ export class ToolActivationController {
 		const mirrorSet = new Set<string>(AGY_MIRROR_TOOL_NAMES);
 		const hasAnyMirror = current.some((t) => mirrorSet.has(t));
 		const nonMirrorCurrent = current.filter((t) => !mirrorSet.has(t));
+
+		if (isVirtualModel) {
+			// 虚拟路由模型会在运行时按步切换物理模型：保留全部非镜像用户工具，同时激活但隐藏声明的 AGY 镜像工具
+			const userNonMirrorCurrent = nonMirrorCurrent.filter(
+				(name) => !this.temporarilyInjectedTools.has(name),
+			);
+			this.temporarilyInjectedTools.clear();
+			let userTools: string[];
+			if (this.savedUserActiveTools) {
+				const dynamicAdditions = userNonMirrorCurrent.filter(
+					(name) => !OVERLAPPING_PI_BASE_TOOLS.has(name),
+				);
+				userTools = Array.from(new Set([...this.savedUserActiveTools, ...dynamicAdditions]));
+				this.savedUserActiveTools = undefined;
+			} else {
+				userTools = userNonMirrorCurrent;
+			}
+			this.hideMirrorDeclarations = true;
+			this.virtualMirrorActive = true;
+			this.lastAppliedMode = undefined;
+			this.pi.setActiveTools([...userTools, ...AGY_MIRROR_TOOL_NAMES]);
+			return;
+		}
+
+		this.hideMirrorDeclarations = false;
+		this.virtualMirrorActive = false;
 
 		if (!this.savedUserActiveTools && nonMirrorCurrent.length > 0) {
 			this.savedUserActiveTools = nonMirrorCurrent;
@@ -161,6 +196,10 @@ export class ToolActivationController {
 	}
 
 	private restoreUserTools(): void {
+		this.hideMirrorDeclarations = false;
+		const wasVirtualMirrorActive = this.virtualMirrorActive;
+		this.virtualMirrorActive = false;
+
 		let current: string[];
 		try {
 			current = this.pi.getActiveTools();
@@ -182,7 +221,9 @@ export class ToolActivationController {
 			this.pi.setActiveTools(restored);
 		} else if (hasAnyMirror) {
 			this.pi.setActiveTools(
-				nonMirrorCurrent.length > 0 ? nonMirrorCurrent : ["read", "bash", "edit", "write"],
+				nonMirrorCurrent.length > 0 || wasVirtualMirrorActive
+					? nonMirrorCurrent
+					: ["read", "bash", "edit", "write"],
 			);
 		}
 	}

@@ -861,13 +861,20 @@ export class AgyTurnMirrorBroker {
 	}
 }
 
+export interface MirrorToolDefinitionOptions {
+	/** 处于虚拟路由模型下时向 Pi 隐藏镜像工具声明（保持可执行，但不暴露给非 Antigravity 模型与系统提示词） */
+	shouldHideMirrorDeclarations?: () => boolean;
+}
+
 /**
- * 构建全部 7 个模式 A 语义镜像工具定义。
+ * 构建全部 8 个模式 A 语义镜像工具定义。
  * 默认设为 `defaultActive: false` 且无 `promptSnippet`，仅在激活 `agy-tools` / `hybrid` 模式时动态启用。
+ * 设为 `exposure: "model-only"`，确保不会被 `codemode` 等工具列为可编排子工具。
  */
 export function createAgyMirrorToolDefinitions(
 	broker: AgyTurnMirrorBroker,
 	onUserAbortSession?: (agySessionId: string) => void,
+	options?: MirrorToolDefinitionOptions,
 ): ToolDefinition<typeof MirrorToolParamsSchema, AgyMirrorToolDetails>[] {
 	const labels: Record<AgyMirrorToolName, string> = {
 		agy_read: "Antigravity Read",
@@ -887,8 +894,15 @@ export function createAgyMirrorToolDefinitions(
 			label: labels[toolName],
 			description: `Mirrors native Antigravity tool execution (${toolName}).`,
 			parameters: MirrorToolParamsSchema,
+			exposure: "model-only",
 			defaultActive: false,
 			executionMode: "parallel",
+			prepareLoadout: options?.shouldHideMirrorDeclarations
+				? () =>
+						options.shouldHideMirrorDeclarations?.()
+							? { hiddenDeclarations: [toolName] }
+							: undefined
+				: undefined,
 			renderShell: renderers.renderShell,
 			renderCall: renderers.renderCall,
 			renderResult: renderers.renderResult,

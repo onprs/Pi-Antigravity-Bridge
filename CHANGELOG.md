@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-12-07
+
+### Fixed
+
+- 修复搭配 `pi-fusion-router` 等虚拟路由模型并在 `hybrid` 或 `agy-tools` 模式下使用 Antigravity 模型时，执行原生工具报错 `Tool agy_bash not found`、未持久化会话锚点及状态栏未联动的问题。
+
 ## [0.1.22] - 2026-12-06
 
 ### Fixed

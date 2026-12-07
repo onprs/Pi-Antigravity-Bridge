@@ -40,17 +40,19 @@ import { prepareCustomizationMount } from "../src/session/customization-mounter.
 import {
 	AgyTurnMirrorBroker,
 	classifyAgyToolCall,
+	createAgyMirrorToolDefinitions,
 	isBackgroundCommandInput,
 	stripTerminalSpinnerFrames,
 	type DetachedMirrorCall,
 } from "../src/tools/agy-mirror-tools.ts";
-import { getMirrorToolRenderers } from "../src/tools/agy-renderers.ts";
+import { AGY_MIRROR_TOOL_NAMES, getMirrorToolRenderers } from "../src/tools/agy-renderers.ts";
 import {
 	formatBackgroundTaskFinishedNotice,
 	formatBackgroundTaskWidgetLines,
 	formatDetachedAgentMessageNotice,
 } from "../src/ui/background-tasks.ts";
 import { ToolActivationController } from "../src/ui/commands.ts";
+import { updateAntigravityStatusBar } from "../src/ui/status-bar.ts";
 
 function encodeVarint(value: number): Buffer {
 	const bytes: number[] = [];
@@ -1567,5 +1569,130 @@ describe("官方原生 Plugin 生态挂载、纯净模式上下文与零系统�
 			.render(120);
 		assert.equal(fallbackCallLines.length, 1);
 		assert.ok(fallbackCallLines[0].includes("read File .gitignore"));
+	});
+
+	it("虚拟路由模型 (router/fusion) 在 hybrid/agy-tools 下保留标准 Pi 工具并隐藏镜像工具声明，切走或切换 pi-tools 时无损还原", () => {
+		let activeTools = ["read", "bash", "edit", "write", "codemode", "context_recall"];
+		const fakePi = {
+			getActiveTools: () => [...activeTools],
+			getAllTools: () => activeTools.map((name) => ({ name })),
+			setActiveTools: (next: string[]) => {
+				activeTools = [...next];
+			},
+		} as unknown as ExtensionAPI;
+
+		const ctrl = new ToolActivationController(fakePi);
+		const mirrorTools = createAgyMirrorToolDefinitions(new AgyTurnMirrorBroker(), undefined, {
+			shouldHideMirrorDeclarations: () => ctrl.shouldHideMirrorDeclarations(),
+		});
+		for (const tool of mirrorTools) {
+			assert.equal(tool.exposure, "model-only");
+		}
+
+		const virtualCtx = {
+			model: { provider: "router", id: "fusion", api: "pi-virtual" },
+		} as unknown as ExtensionContext;
+		const agyCtx = {
+			model: { provider: "antigravity", id: "gemini-4-hydrogen", api: "antigravity-acp" },
+		} as unknown as ExtensionContext;
+		const codexCtx = {
+			model: { provider: "custom.codex", id: "gpt-6.2-sol", api: "openai-responses" },
+		} as unknown as ExtensionContext;
+
+		// 1. 虚拟模型 + hybrid：Pi 标准工具和扩展工具保持激活，同时镜像工具也激活但 prepareLoadout 隐藏声明
+		ctrl.syncForContext(virtualCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "hybrid" });
+		assert.equal(ctrl.shouldHideMirrorDeclarations(), true);
+		for (const expected of ["read", "bash", "edit", "write", "codemode", "context_recall", ...AGY_MIRROR_TOOL_NAMES]) {
+			assert.ok(activeTools.includes(expected), `应保留并激活工具 ${expected}`);
+		}
+		for (const tool of mirrorTools) {
+			assert.deepEqual(tool.prepareLoadout?.({} as never), { hiddenDeclarations: [tool.name] });
+		}
+
+		// 2. 切入物理 Antigravity + hybrid：取消隐藏声明并剔除与 AGY 重叠的基础工具
+		ctrl.syncForContext(agyCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "hybrid" });
+		assert.equal(ctrl.shouldHideMirrorDeclarations(), false);
+		assert.ok(!activeTools.includes("bash"));
+		assert.ok(!activeTools.includes("read"));
+		assert.ok(activeTools.includes("codemode"));
+		assert.ok(activeTools.includes("context_recall"));
+		assert.ok(activeTools.includes("agy_bash"));
+		for (const tool of mirrorTools) {
+			assert.equal(tool.prepareLoadout?.({} as never), undefined);
+		}
+
+		// 3. 从物理 Antigravity 切回虚拟模型：还原此前保存的用户基础工具并重新隐藏镜像声明
+		ctrl.syncForContext(virtualCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "hybrid" });
+		assert.equal(ctrl.shouldHideMirrorDeclarations(), true);
+		assert.ok(activeTools.includes("bash"));
+		assert.ok(activeTools.includes("read"));
+		assert.ok(activeTools.includes("agy_bash"));
+
+		// 4. 切换至 pi-tools 或非 AGY 物理模型：关闭隐藏声明并卸载镜像工具
+		ctrl.syncForContext(virtualCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "pi-tools" });
+		assert.equal(ctrl.shouldHideMirrorDeclarations(), false);
+		assert.deepEqual(
+			activeTools.sort(),
+			["bash", "codemode", "context_recall", "edit", "read", "write"],
+		);
+
+		ctrl.syncForContext(virtualCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "agy-tools" });
+		assert.equal(ctrl.shouldHideMirrorDeclarations(), true);
+		assert.ok(activeTools.includes("agy_bash"));
+		ctrl.syncForContext(codexCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "agy-tools" });
+		assert.equal(ctrl.shouldHideMirrorDeclarations(), false);
+		assert.deepEqual(
+			activeTools.sort(),
+			["bash", "codemode", "context_recall", "edit", "read", "write"],
+		);
+
+		// 5. --no-tools 空工具集下切入再切出虚拟模型，不会误塞默认工具
+		let emptyTools: string[] = [];
+		const emptyPi = {
+			getActiveTools: () => [...emptyTools],
+			getAllTools: () => [],
+			setActiveTools: (next: string[]) => {
+				emptyTools = [...next];
+			},
+		} as unknown as ExtensionAPI;
+		const emptyCtrl = new ToolActivationController(emptyPi);
+		emptyCtrl.syncForContext(virtualCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "hybrid" });
+		assert.equal(emptyCtrl.shouldHideMirrorDeclarations(), true);
+		emptyCtrl.syncForContext(codexCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "hybrid" });
+		assert.deepEqual(emptyTools, []);
+
+		// 6. 虚拟模型状态栏：仅在正在路由至 AGY、最新正常回复属于 AGY 或有后台任务时展示
+		let statusValue: string | undefined = "stale";
+		let branchEntries: Array<{ type: string; message?: { role: string; provider: string; stopReason: string } }> = [];
+		const statusCtx = {
+			hasUI: true,
+			model: { provider: "router", id: "fusion", api: "pi-virtual" },
+			ui: {
+				setStatus: (_key: string, val: string | undefined) => {
+					statusValue = val;
+				},
+			},
+			sessionManager: {
+				getBranch: () => branchEntries,
+			},
+		} as unknown as ExtensionContext;
+
+		updateAntigravityStatusBar(statusCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "hybrid" }, {});
+		assert.equal(statusValue, undefined);
+
+		updateAntigravityStatusBar(statusCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "hybrid" }, { activeTurn: true });
+		assert.equal(statusValue, "AGY:hybrid(default)");
+
+		branchEntries = [
+			{ type: "message", message: { role: "assistant", provider: "antigravity", stopReason: "stop" } },
+		];
+		updateAntigravityStatusBar(statusCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "hybrid" }, {});
+		assert.equal(statusValue, "AGY:hybrid(default)");
+
+		branchEntries = [
+			{ type: "message", message: { role: "assistant", provider: "custom.codex", stopReason: "stop" } },
+		];
+		updateAntigravityStatusBar(statusCtx, { ...DEFAULT_BRIDGE_CONFIG, toolMode: "hybrid" }, {});
+		assert.equal(statusValue, undefined);
 	});
 });
