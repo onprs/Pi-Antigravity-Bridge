@@ -21,11 +21,17 @@ import {
 	isQuotaErrorMessage,
 	isQuotaOrAuthError,
 } from "../acp/auth-state.ts";
-import { BRIDGE_AGENT_NAME, type AcpClientConnection, type AcpProcessManager } from "../acp/process-manager.ts";
+import {
+	AcpRpcError,
+	BRIDGE_AGENT_NAME,
+	type AcpClientConnection,
+	type AcpProcessManager,
+} from "../acp/process-manager.ts";
 import type {
 	AcpAvailableModel,
 	AcpConfigOption,
 	AcpMcpServerSpec,
+	AcpPermissionOption,
 	AcpPromptBlock,
 	AcpPromptResponse,
 	AcpPromptUsage,
@@ -53,6 +59,7 @@ import {
 } from "../config.ts";
 import {
 	LocalHttpMcpBridge,
+	MCP_SERVER_NAME,
 	type ParkedToolCall,
 	toExposedMcpToolName,
 } from "../mcp/http-mcp-bridge.ts";
@@ -321,12 +328,15 @@ interface ManagedSessionLedger {
 	hostMcpTools: Tool[];
 	toolsDigest: string;
 	mountDigest: string;
+	processProfileDigest: string;
 	toolMode: ToolMode;
 	configOptions: AcpConfigOption[];
 	availableModels: AcpAvailableModel[];
+	availableModeIds: Set<string>;
 	appliedModelValue?: string;
 	appliedThoughtLevel?: string;
 	appliedExecMode?: string;
+	effectiveExecMode?: string;
 	/** 最近一次在此会话上执行请求的 Pi 模型 ID（防止切换模型后旧会话迟到 usage_update 污染新模型窗口） */
 	lastSelectedModelId?: string;
 	/** 本次随 SQLite 多步预注入一起写入、尚未在下一条 `session/prompt` 的 `onPayload` 中通告的分片列表 */
@@ -380,6 +390,118 @@ interface ManagedSessionLedger {
 }
 
 const DEFAULT_SESSION_KEY = "__default_pi_session__";
+
+function normalizeToolMatchToken(name: string): string {
+	return name.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function extractCallMcpToolInfo(rawInput: unknown): { serverName?: string; toolName?: string } {
+	if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+		return {};
+	}
+	const rec = rawInput as Record<string, unknown>;
+	const serverRaw =
+		typeof rec.server_name === "string"
+			? rec.server_name
+			: typeof rec.serverName === "string"
+				? rec.serverName
+				: undefined;
+	const toolRaw =
+		typeof rec.tool_name === "string"
+			? rec.tool_name
+			: typeof rec.toolName === "string"
+				? rec.toolName
+				: typeof rec.name === "string"
+					? rec.name
+					: undefined;
+	return {
+		serverName: serverRaw?.trim() || undefined,
+		toolName: toolRaw?.trim() || undefined,
+	};
+}
+
+function hasNativeAgyCommandOrFileInput(rawInput: unknown): boolean {
+	if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+		return false;
+	}
+	const rec = rawInput as Record<string, unknown>;
+	return (
+		"CommandLine" in rec ||
+		"TargetFile" in rec ||
+		"AbsolutePath" in rec ||
+		"CodeMarkdown" in rec ||
+		"TargetContent" in rec
+	);
+}
+
+function pickAutoApprovePermissionOption(
+	options: readonly AcpPermissionOption[],
+): AcpPermissionOption | undefined {
+	return (
+		options.find((opt) => opt.kind === "allow_once") ??
+		options.find((opt) => opt.kind === "allow_always") ??
+		options.find(
+			(opt) =>
+				opt.kind !== "reject_once" &&
+				opt.kind !== "reject_always" &&
+				/^(allow|allow[-_]?once|allow[-_]?always|approve)$/i.test(opt.optionId),
+		)
+	);
+}
+
+function computeLaunchProfileDigest(config: BridgeConfig): string {
+	return JSON.stringify([
+		config.toolMode,
+		config.agyCustomAgent ?? "",
+		config.processPerSession,
+		config.sandbox,
+		config.dangerouslySkipPermissions,
+		config.agyExtraArgs ?? [],
+		config.agyBin ?? "",
+		config.geminiDir,
+		config.appDataDirName,
+	]);
+}
+
+function mergeConfigOptionsById(
+	existing: readonly AcpConfigOption[],
+	incoming: readonly AcpConfigOption[],
+): AcpConfigOption[] {
+	const merged = new Map<string, AcpConfigOption>();
+	for (const opt of existing) {
+		merged.set(opt.id, opt);
+	}
+	for (const opt of incoming) {
+		merged.set(opt.id, opt);
+	}
+	return Array.from(merged.values());
+}
+
+function extractModeMetadata(
+	configOptions: readonly AcpConfigOption[] | undefined,
+	modes: AcpSessionNewResult["modes"] | undefined,
+): { availableModeIds: Set<string>; currentModeId?: string } {
+	const availableModeIds = new Set<string>();
+	for (const mode of modes?.availableModes ?? []) {
+		if (typeof mode?.id === "string" && mode.id.trim().length > 0) {
+			availableModeIds.add(mode.id.trim());
+		}
+	}
+	const modeOpt = configOptions?.find((opt) => opt.id === "mode");
+	for (const choice of modeOpt?.options ?? []) {
+		if (typeof choice?.value === "string" && choice.value.trim().length > 0) {
+			availableModeIds.add(choice.value.trim());
+		}
+	}
+	const currentModeId =
+		(typeof modeOpt?.currentValue === "string" && modeOpt.currentValue.trim().length > 0
+			? modeOpt.currentValue.trim()
+			: undefined) ??
+		(typeof modes?.currentModeId === "string" && modes.currentModeId.trim().length > 0
+			? modes.currentModeId.trim()
+			: undefined);
+	return { availableModeIds, currentModeId };
+}
 
 /**
  * 判断是否应因 `pi-traffic-optimization` 归档投影状态变更而按需重建瘦身后的 AGY 会话：
@@ -563,6 +685,7 @@ export class TurnCoordinator {
 			usedTokens: ledger?.usedTokens,
 			windowSize: ledger?.windowSize,
 			backendCompactedRecently: ledger?.backendCompactedRecently,
+			effectiveExecMode: ledger?.effectiveExecMode,
 			activeTurn: Boolean(
 				ledger && (ledger.activePump || ledger.parkedCalls.size > 0 || ledger.inFlightPrompt),
 			),
@@ -587,10 +710,34 @@ export class TurnCoordinator {
 		this.abortLedgerTurnNonBlocking(ledger);
 	}
 
-	/** 实时切换当前活跃会话的 AGY 原生执行模式（`default` | `accept-edits` | `plan`） */
-	async applyExecutionModeLive(mode: string): Promise<void> {
+	/** 实时切换当前活跃会话的 AGY 原生执行模式（`default` | `accept-edits` | `auto` | `plan`） */
+	async applyExecutionModeLive(mode: string): Promise<{
+		applied: boolean;
+		unsupported?: boolean;
+		availableModes?: string[];
+		fallbackMode?: string;
+		error?: string;
+	}> {
 		const ledger = this.ledgers.get(this.resolveCurrentPiSessionKey());
-		if (!ledger || !ledger.conn.isAlive || ledger.toolMode === "pi-tools") return;
+		if (!ledger || !ledger.conn.isAlive || ledger.toolMode === "pi-tools") {
+			return { applied: true };
+		}
+		if (
+			mode === "auto" &&
+			ledger.availableModeIds.size > 0 &&
+			!ledger.availableModeIds.has("auto")
+		) {
+			ledger.appliedExecMode = mode;
+			if (!ledger.effectiveExecMode) {
+				ledger.effectiveExecMode = "default";
+			}
+			return {
+				applied: false,
+				unsupported: true,
+				availableModes: Array.from(ledger.availableModeIds),
+				fallbackMode: ledger.effectiveExecMode,
+			};
+		}
 		try {
 			const res = await ledger.conn.request<AcpSetConfigOptionResult>(
 				"session/set_config_option",
@@ -601,12 +748,34 @@ export class TurnCoordinator {
 				},
 				{ timeoutMs: 8_000 },
 			);
-			if (res.configOptions) {
-				ledger.configOptions = res.configOptions;
-			}
+			this.applyLedgerModeMetadata(ledger, res.configOptions, undefined, { mergePartial: true });
 			ledger.appliedExecMode = mode;
-		} catch {
-			// 忽略离线会话设置失败，下一轮请求会自动重新对齐
+			if (!res.configOptions?.some((o) => o.id === "mode")) {
+				ledger.effectiveExecMode = mode;
+			}
+			updateAntigravityStatusBar(
+				this.activeContext,
+				this.currentConfig,
+				this.getTelemetrySnapshot(ledger.piSessionKey),
+			);
+			return { applied: true };
+		} catch (error) {
+			if (error instanceof AcpRpcError) {
+				ledger.appliedExecMode = mode;
+				if (!ledger.effectiveExecMode) {
+					ledger.effectiveExecMode = "default";
+				}
+				return {
+					applied: false,
+					error: error.message,
+					fallbackMode: ledger.effectiveExecMode,
+				};
+			}
+			return {
+				applied: false,
+				error: error instanceof Error ? error.message : String(error),
+				fallbackMode: ledger.effectiveExecMode ?? "default",
+			};
 		}
 	}
 
@@ -1002,7 +1171,22 @@ export class TurnCoordinator {
 		}
 
 		if (update.sessionUpdate === "config_option_update" && update.configOptions) {
-			ledger.configOptions = update.configOptions;
+			this.applyLedgerModeMetadata(ledger, update.configOptions, undefined, { mergePartial: true });
+			updateAntigravityStatusBar(
+				this.activeContext,
+				this.currentConfig,
+				this.getTelemetrySnapshot(ledger.piSessionKey),
+			);
+			return;
+		}
+
+		if (update.sessionUpdate === "current_mode_update" && update.currentModeId) {
+			ledger.effectiveExecMode = update.currentModeId;
+			updateAntigravityStatusBar(
+				this.activeContext,
+				this.currentConfig,
+				this.getTelemetrySnapshot(ledger.piSessionKey),
+			);
 			return;
 		}
 
@@ -1026,13 +1210,25 @@ export class TurnCoordinator {
 
 		// 处理工具调用事件路由：优先依据真实 `update.name` 精准区分宿主 MCP 工具前置宣告与 AGY 原生工具调用
 		if (update.sessionUpdate === "tool_call") {
-			const isHostMcpAnnouncement = this.isHostMcpToolEvent(ledger, update.title, update.name);
+			const isHostMcpAnnouncement = this.isHostMcpToolEvent(
+				ledger,
+				update.title,
+				update.name,
+				update.rawInput,
+			);
 			if (isHostMcpAnnouncement) {
 				ledger.hostMcpAnnouncementIds.add(update.toolCallId);
-				this.httpMcpBridge.recordAcpToolAnnouncement(
-					sessionId,
-					update.name || update.title || "",
-				);
+				const announcedName =
+					this.extractHostMcpAnnouncementName(
+						ledger,
+						update.title,
+						update.name,
+						update.rawInput,
+					) ||
+					update.name ||
+					update.title ||
+					"";
+				this.httpMcpBridge.recordAcpToolAnnouncement(sessionId, announcedName);
 				if (ledger.activePump && !ledger.activePump.finished) {
 					ledger.activePump.pendingAnnouncedMcpCount++;
 				}
@@ -1053,7 +1249,7 @@ export class TurnCoordinator {
 		if (update.sessionUpdate === "tool_call_update") {
 			const isHostMcp =
 				ledger.hostMcpAnnouncementIds.has(update.toolCallId) ||
-				this.isHostMcpToolEvent(ledger, update.title, update.name);
+				this.isHostMcpToolEvent(ledger, update.title, update.name, update.rawInput);
 			if (!isHostMcp && ledger.toolMode !== "pi-tools") {
 				if (this.backgroundTasks.has(sessionId, update.toolCallId)) {
 					// 已转入后台的命令由跟踪器接手，迟到的终态更新不再静默丢弃
@@ -1187,43 +1383,199 @@ export class TurnCoordinator {
 		});
 	}
 
+	private applyLedgerModeMetadata(
+		ledger: ManagedSessionLedger,
+		configOptions: readonly AcpConfigOption[] | undefined,
+		modes: AcpSessionNewResult["modes"] | undefined,
+		options?: { mergePartial?: boolean },
+	): void {
+		if (configOptions) {
+			const isPartial =
+				Boolean(options?.mergePartial) &&
+				ledger.configOptions.length > 0 &&
+				!configOptions.some((o) => o.id === "model");
+			ledger.configOptions = isPartial
+				? mergeConfigOptionsById(ledger.configOptions, configOptions)
+				: [...configOptions];
+		}
+		const meta = extractModeMetadata(configOptions ?? ledger.configOptions, modes);
+		if (meta.availableModeIds.size > 0) {
+			ledger.availableModeIds = meta.availableModeIds;
+		}
+		if (meta.currentModeId) {
+			ledger.effectiveExecMode = meta.currentModeId;
+		}
+	}
+
+	private matchesExposedHostMcpTool(ledger: ManagedSessionLedger, candidate: string): boolean {
+		if (ledger.hostMcpTools.length === 0) return false;
+		const trimmed = candidate.trim();
+		if (!trimmed) return false;
+		const lower = trimmed.toLowerCase();
+		const hasPrefix = lower.startsWith("mcp_pi_tools_");
+		const bare = hasPrefix ? lower.slice("mcp_pi_tools_".length) : lower;
+		const bareNorm = normalizeToolMatchToken(bare);
+		return ledger.hostMcpTools.some((t) => {
+			const origLower = t.name.toLowerCase();
+			const exposedLower = toExposedMcpToolName(t.name).toLowerCase();
+			if (bare === origLower || bare === exposedLower) {
+				return true;
+			}
+			if (hasPrefix && bareNorm.length > 0) {
+				return (
+					bareNorm === normalizeToolMatchToken(t.name) ||
+					bareNorm === normalizeToolMatchToken(exposedLower)
+				);
+			}
+			return false;
+		});
+	}
+
+	private extractHostMcpAnnouncementName(
+		ledger: ManagedSessionLedger,
+		rawTitle: string | undefined,
+		rawName?: string,
+		rawInput?: unknown,
+	): string | undefined {
+		const lowerName = rawName?.trim().toLowerCase() ?? "";
+		if (lowerName === "call_mcp_tool" || !rawName) {
+			const info = extractCallMcpToolInfo(rawInput);
+			if (info.serverName === MCP_SERVER_NAME && info.toolName) {
+				return info.toolName;
+			}
+			if (info.toolName && info.toolName.toLowerCase().startsWith("mcp_pi_tools_")) {
+				return info.toolName;
+			}
+		}
+		if (rawName && rawName.trim().length > 0) {
+			return rawName.trim();
+		}
+		if (rawTitle && this.matchesExposedHostMcpTool(ledger, rawTitle)) {
+			return rawTitle.trim();
+		}
+		return rawTitle?.trim() || undefined;
+	}
+
 	private isHostMcpToolEvent(
 		ledger: ManagedSessionLedger,
 		rawTitle: string | undefined,
 		rawName?: string,
+		rawInput?: unknown,
 	): boolean {
 		if (ledger.hostMcpTools.length === 0) {
 			return false;
 		}
 		if (rawName && rawName.trim().length > 0) {
 			const lowerName = rawName.trim().toLowerCase();
-			if (lowerName.startsWith("mcp_pi_tools_")) {
-				return true;
+			if (lowerName === "call_mcp_tool") {
+				const info = extractCallMcpToolInfo(rawInput);
+				if (info.serverName !== undefined) {
+					return (
+						info.serverName === MCP_SERVER_NAME &&
+						Boolean(info.toolName && this.matchesExposedHostMcpTool(ledger, info.toolName))
+					);
+				}
+				if (info.toolName && info.toolName.toLowerCase().startsWith("mcp_pi_tools_")) {
+					return this.matchesExposedHostMcpTool(ledger, info.toolName);
+				}
+				return false;
 			}
-			if (
-				ledger.hostMcpTools.some(
-					(t) =>
-						lowerName === t.name.toLowerCase() ||
-						lowerName === toExposedMcpToolName(t.name).toLowerCase(),
-				)
-			) {
+			if (lowerName.startsWith("mcp_pi_tools_")) {
+				return this.matchesExposedHostMcpTool(ledger, rawName);
+			}
+			if (this.matchesExposedHostMcpTool(ledger, rawName)) {
 				return true;
 			}
 			// 若服务端已提供明确的非宿主原生工具名（如 read_file / list_resources），不再按 title 子串模糊匹配，防止误吞或门控泄漏
 			return false;
 		}
-		if (!rawTitle) {
+		if (hasNativeAgyCommandOrFileInput(rawInput)) {
 			return false;
 		}
-		const lower = rawTitle.trim().toLowerCase();
-		if (lower.includes("mcp_pi_tools_")) {
+		const info = extractCallMcpToolInfo(rawInput);
+		if (info.serverName !== undefined) {
+			return (
+				info.serverName === MCP_SERVER_NAME &&
+				Boolean(info.toolName && this.matchesExposedHostMcpTool(ledger, info.toolName))
+			);
+		}
+		const trimmedTitle = rawTitle?.trim();
+		if (!trimmedTitle) {
+			return false;
+		}
+		const prefixedMatch = /^(?:run\s+|mcp\s+tool\s+)?(mcp_pi_tools_[a-zA-Z0-9_.-]+)$/i.exec(
+			trimmedTitle,
+		);
+		if (prefixedMatch?.[1]) {
+			return this.matchesExposedHostMcpTool(ledger, prefixedMatch[1]);
+		}
+		if (!/\s/.test(trimmedTitle)) {
+			return this.matchesExposedHostMcpTool(ledger, trimmedTitle);
+		}
+		return false;
+	}
+
+	private isHostMcpPermissionRequest(
+		ledger: ManagedSessionLedger,
+		params: AcpRequestPermissionParams,
+	): boolean {
+		if (!ledger.mcpToken || ledger.hostMcpTools.length === 0) {
+			return false;
+		}
+		const tc = params.toolCall;
+		if (!tc) {
+			return false;
+		}
+		if (hasNativeAgyCommandOrFileInput(tc.rawInput)) {
+			return false;
+		}
+		const info = extractCallMcpToolInfo(tc.rawInput);
+		if (info.serverName !== undefined && info.serverName !== MCP_SERVER_NAME) {
+			return false;
+		}
+
+		if (tc.name && tc.name.trim().length > 0) {
+			const lowerName = tc.name.trim().toLowerCase();
+			if (lowerName === "call_mcp_tool") {
+				if (info.serverName !== undefined) {
+					return (
+						info.serverName === MCP_SERVER_NAME &&
+						Boolean(info.toolName && this.matchesExposedHostMcpTool(ledger, info.toolName))
+					);
+				}
+				if (info.toolName && info.toolName.toLowerCase().startsWith("mcp_pi_tools_")) {
+					return this.matchesExposedHostMcpTool(ledger, info.toolName);
+				}
+				return false;
+			}
+			if (lowerName.startsWith("mcp_pi_tools_")) {
+				return this.matchesExposedHostMcpTool(ledger, tc.name);
+			}
+			return false;
+		}
+
+		if (tc.toolCallId && ledger.hostMcpAnnouncementIds.has(tc.toolCallId)) {
 			return true;
 		}
-		return ledger.hostMcpTools.some(
-			(t) =>
-				lower === t.name.toLowerCase() ||
-				lower === toExposedMcpToolName(t.name).toLowerCase(),
+
+		if (info.serverName !== undefined) {
+			return (
+				info.serverName === MCP_SERVER_NAME &&
+				Boolean(info.toolName && this.matchesExposedHostMcpTool(ledger, info.toolName))
+			);
+		}
+
+		const trimmedTitle = tc.title?.trim();
+		if (!trimmedTitle) {
+			return false;
+		}
+		const prefixedMatch = /^(?:run\s+|mcp\s+tool\s+)?(mcp_pi_tools_[a-zA-Z0-9_.-]+)$/i.exec(
+			trimmedTitle,
 		);
+		if (prefixedMatch?.[1]) {
+			return this.matchesExposedHostMcpTool(ledger, prefixedMatch[1]);
+		}
+		return false;
 	}
 
 	private async runStreamStep(
@@ -1341,13 +1693,15 @@ export class TurnCoordinator {
 
 		// 2c. 连续正常追问：先确认上一轮在途请求已完全收敛；若底层卡死则自动驱逐重建，否则直接复用会话与缓存
 		const currentAuthFingerprint = computeAgyAuthStateFingerprint(this.currentConfig);
+		const currentProcessProfileDigest = computeLaunchProfileDigest(this.currentConfig);
 		let skipAnchorRestoreForProjectionSync = false;
 		const idleCandidate = this.ledgers.get(piSessionKey);
 		if (
 			idleCandidate &&
 			idleCandidate.conn.isAlive &&
 			idleCandidate.toolMode === this.currentConfig.toolMode &&
-			idleCandidate.mountDigest === mountInfo.mountDigest
+			idleCandidate.mountDigest === mountInfo.mountDigest &&
+			idleCandidate.processProfileDigest === currentProcessProfileDigest
 		) {
 			const idleOk = await this.waitForInFlightPrompt(idleCandidate, 2_500, options?.signal);
 			if (!idleOk) {
@@ -1743,9 +2097,7 @@ export class TurnCoordinator {
 					this.httpMcpBridge.updateBindingSessionId(ledger.mcpToken, resumed.sessionId);
 				}
 			}
-			if (resumed.configOptions) {
-				ledger.configOptions = resumed.configOptions;
-			}
+			this.applyLedgerModeMetadata(ledger, resumed.configOptions, resumed.modes);
 			if (resumed.models?.availableModels) {
 				ledger.availableModels = resumed.models.availableModels;
 			}
@@ -1977,9 +2329,7 @@ export class TurnCoordinator {
 			if (ledger.mcpToken) {
 				this.httpMcpBridge.updateBindingSessionId(ledger.mcpToken, resumed.sessionId);
 			}
-			if (resumed.configOptions) {
-				ledger.configOptions = resumed.configOptions;
-			}
+			this.applyLedgerModeMetadata(ledger, resumed.configOptions, resumed.modes);
 			if (resumed.models?.availableModels) {
 				ledger.availableModels = resumed.models.availableModels;
 			}
@@ -2074,9 +2424,7 @@ export class TurnCoordinator {
 				{ timeoutMs: 20_000, signal },
 			);
 			ledger.conn.trackSession(resumed.sessionId);
-			if (resumed.configOptions) {
-				ledger.configOptions = resumed.configOptions;
-			}
+			this.applyLedgerModeMetadata(ledger, resumed.configOptions, resumed.modes);
 			if (resumed.models?.availableModels) {
 				ledger.availableModels = resumed.models.availableModels;
 			}
@@ -3296,6 +3644,7 @@ export class TurnCoordinator {
 					).archivedCount
 				: 0;
 
+			const initialModeMeta = extractModeMetadata(sessionInfo.configOptions, sessionInfo.modes);
 			const ledger: ManagedSessionLedger = Object.assign(ledgerDraft, {
 				piSessionKey: params.piSessionKey,
 				agySessionId: sessionInfo.sessionId,
@@ -3308,9 +3657,12 @@ export class TurnCoordinator {
 				hostMcpTools: params.hostMcpTools,
 				toolsDigest: params.toolsDigest,
 				mountDigest: params.mountDigest,
+				processProfileDigest: computeLaunchProfileDigest(this.currentConfig),
 				toolMode: this.currentConfig.toolMode,
 				configOptions: sessionInfo.configOptions ?? [],
 				availableModels: sessionInfo.models?.availableModels ?? [],
+				availableModeIds: initialModeMeta.availableModeIds,
+				effectiveExecMode: initialModeMeta.currentModeId,
 				pendingPreloadedTurns: appliedPreloadedTurns,
 				initialReplayPending: priorHistory.length > 0 && !priorHistoryRestored,
 				syncedMessageCount: priorHistory.length,
@@ -3382,7 +3734,7 @@ export class TurnCoordinator {
 					{ timeoutMs: 10_000, signal: options?.signal },
 				);
 				if (res.configOptions) {
-					ledger.configOptions = res.configOptions;
+					this.applyLedgerModeMetadata(ledger, res.configOptions, undefined);
 				}
 				ledger.appliedModelValue = resolved.configModelValue;
 				// 切换模型后服务端可能重置 thought_level 为新模型默认值，同步刷新本地缓存以触发精确重对齐
@@ -3414,7 +3766,7 @@ export class TurnCoordinator {
 						{ timeoutMs: 10_000, signal: options?.signal },
 					);
 					if (res.configOptions) {
-						ledger.configOptions = res.configOptions;
+						this.applyLedgerModeMetadata(ledger, res.configOptions, undefined);
 					}
 					ledger.appliedThoughtLevel = targetEffort;
 				} catch {
@@ -3429,22 +3781,40 @@ export class TurnCoordinator {
 			ledger.toolMode !== "pi-tools" &&
 			ledger.appliedExecMode !== this.currentConfig.agyExecutionMode
 		) {
+			const targetMode = this.currentConfig.agyExecutionMode;
+			if (
+				targetMode === "auto" &&
+				ledger.availableModeIds.size > 0 &&
+				!ledger.availableModeIds.has("auto")
+			) {
+				ledger.appliedExecMode = targetMode;
+				if (!ledger.effectiveExecMode) {
+					ledger.effectiveExecMode = "default";
+				}
+				return;
+			}
 			try {
 				const res = await ledger.conn.request<AcpSetConfigOptionResult>(
 					"session/set_config_option",
 					{
 						sessionId: ledger.agySessionId,
 						configId: "mode",
-						value: this.currentConfig.agyExecutionMode,
+						value: targetMode,
 					},
 					{ timeoutMs: 8_000, signal: options?.signal },
 				);
-				if (res.configOptions) {
-					ledger.configOptions = res.configOptions;
+				this.applyLedgerModeMetadata(ledger, res.configOptions, undefined, { mergePartial: true });
+				ledger.appliedExecMode = targetMode;
+				if (!res.configOptions?.some((o) => o.id === "mode")) {
+					ledger.effectiveExecMode = targetMode;
 				}
-				ledger.appliedExecMode = this.currentConfig.agyExecutionMode;
-			} catch {
-				// 忽略不支持模式的 Agent
+			} catch (error) {
+				if (error instanceof AcpRpcError) {
+					ledger.appliedExecMode = targetMode;
+					if (!ledger.effectiveExecMode) {
+						ledger.effectiveExecMode = "default";
+					}
+				}
 			}
 		}
 	}
@@ -3567,7 +3937,24 @@ export class TurnCoordinator {
 	}
 
 	private async handlePermissionRequest(params: AcpRequestPermissionParams) {
-		const pump = this.ledgersByAgyId.get(params.sessionId)?.activePump;
+		const ledger = this.ledgersByAgyId.get(params.sessionId);
+		if (
+			this.currentConfig.autoApproveHostMcpTools &&
+			ledger &&
+			this.isHostMcpPermissionRequest(ledger, params)
+		) {
+			const allowOption = pickAutoApprovePermissionOption(params.options);
+			if (allowOption) {
+				return {
+					outcome: {
+						outcome: "selected" as const,
+						optionId: allowOption.optionId,
+					},
+				};
+			}
+		}
+
+		const pump = ledger?.activePump;
 		const canPrompt = this.activeContext?.hasUI ?? false;
 		const result = await this.mirrorBroker.handlePermissionRequest(params);
 		const selection = result.outcome;

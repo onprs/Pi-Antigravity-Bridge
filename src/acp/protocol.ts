@@ -388,6 +388,7 @@ export interface AcpRequestPermissionParams {
 	sessionId: string;
 	toolCall?: {
 		toolCallId: string;
+		name?: string;
 		title?: string;
 		kind?: AcpToolKind;
 		rawInput?: unknown;

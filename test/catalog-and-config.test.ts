@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it } from "node:test";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	buildAgySpawnSpec,
 	quoteWindowsCmdArg,
@@ -26,6 +27,9 @@ import {
 	loadBridgeConfig,
 	resolveEffectiveFlags,
 } from "../src/config.ts";
+import { TurnCoordinator } from "../src/session/turn-coordinator.ts";
+import { AgyTurnMirrorBroker } from "../src/tools/agy-mirror-tools.ts";
+import { registerAntigravityCommands, ToolActivationController } from "../src/ui/commands.ts";
 
 const SAMPLE_AVAILABLE_MODELS: AcpAvailableModel[] = [
 	{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
@@ -125,6 +129,44 @@ describe("配置加载与有效开关推导", () => {
 			});
 			assert.equal(envOverridden.toolMode, "hybrid");
 			assert.equal(envOverridden.bridgePiMcp, true);
+
+			// 权限控制与 auto 模式配置加载及未受信隔离
+			fs.writeFileSync(
+				path.join(agentDir, "antigravity.json"),
+				JSON.stringify({
+					agyExecutionMode: "auto",
+					autoApproveHostMcpTools: false,
+					dangerouslySkipPermissions: true,
+					agyExtraArgs: [" --log-file ", "/tmp/agy.log", "", 42],
+				}),
+			);
+			fs.writeFileSync(
+				path.join(projectDir, ".pi", "antigravity.json"),
+				JSON.stringify({
+					autoApproveHostMcpTools: true,
+					dangerouslySkipPermissions: false,
+					agyExtraArgs: [],
+				}),
+			);
+
+			const untrustedPerm = loadBridgeConfig({
+				cwd: projectDir,
+				isProjectTrusted: false,
+				env: { PI_CODING_AGENT_DIR: agentDir },
+			});
+			assert.equal(untrustedPerm.agyExecutionMode, "auto");
+			assert.equal(untrustedPerm.autoApproveHostMcpTools, false);
+			assert.equal(untrustedPerm.dangerouslySkipPermissions, true);
+			assert.deepEqual(untrustedPerm.agyExtraArgs, ["--log-file", "/tmp/agy.log"]);
+
+			const trustedPerm = loadBridgeConfig({
+				cwd: projectDir,
+				isProjectTrusted: true,
+				env: { PI_CODING_AGENT_DIR: agentDir },
+			});
+			assert.equal(trustedPerm.autoApproveHostMcpTools, true);
+			assert.equal(trustedPerm.dangerouslySkipPermissions, false);
+			assert.deepEqual(trustedPerm.agyExtraArgs, []);
 		} finally {
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
@@ -135,6 +177,9 @@ describe("配置加载与有效开关推导", () => {
 		try {
 			const defaultCfg = loadBridgeConfig({ env: { PI_CODING_AGENT_DIR: tmpEmptyAgentDir } });
 			assert.equal(defaultCfg.toolMode, "hybrid");
+			assert.equal(defaultCfg.autoApproveHostMcpTools, true);
+			assert.equal(defaultCfg.dangerouslySkipPermissions, false);
+			assert.equal(defaultCfg.agyExtraArgs, undefined);
 			const defaultFlags = resolveEffectiveFlags(defaultCfg);
 			assert.equal(defaultFlags.bridgePiMcp, false);
 			assert.equal(defaultFlags.bridgePiSkills, false);
@@ -147,6 +192,8 @@ describe("配置加载与有效开关推导", () => {
 			assert.equal(defaultProfile.excludeDefaultComponents, false);
 			assert.equal(defaultProfile.inheritCustomizations, true);
 			assert.equal(defaultProfile.inheritMcp, true);
+			assert.equal(defaultProfile.dangerouslySkipPermissions, false);
+			assert.deepEqual(defaultProfile.extraArgs, []);
 			assert.equal(defaultProfile.userAgentName, undefined);
 
 			const piToolsCfg = loadBridgeConfig({
@@ -553,6 +600,203 @@ describe("双轨模型家族聚合与 Thinking 档位解析", () => {
 			assert.equal(hydrated.models[0].cost.output, neon.cost.output);
 			assert.equal(hydrated.models[0].cost.cacheRead, neon.cost.cacheRead);
 		} finally {
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+
+		assert.equal(DEFAULT_BRIDGE_CONFIG.toolMode, "hybrid");
+		assert.equal(DEFAULT_BRIDGE_CONFIG.autoApproveHostMcpTools, true);
+		assert.equal(DEFAULT_BRIDGE_CONFIG.dangerouslySkipPermissions, false);
+
+		const skipPermProfile = resolveProcessProfileForConfig({
+			...DEFAULT_BRIDGE_CONFIG,
+			dangerouslySkipPermissions: true,
+			agyExtraArgs: ["--dangerously-skip-permissions", "--cli_dir_name", "custom"],
+		});
+		assert.equal(skipPermProfile.dangerouslySkipPermissions, true);
+		assert.deepEqual(skipPermProfile.extraArgs, [
+			"--dangerously-skip-permissions",
+			"--cli_dir_name",
+			"custom",
+		]);
+	});
+});
+
+describe("进程池隔离、冲突启动参数过滤与 /agy 命令处理", () => {
+	it("AcpProcessManager 按 dangerouslySkipPermissions 与 extraArgs 隔离连接，且过滤受管冲突参数", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-pm-args-"));
+		const argvLogPath = path.join(tmpRoot, "invocations.jsonl");
+		const scriptPath = path.join(tmpRoot, "mock-agy-argv.mjs");
+		const script = `#!/usr/bin/env node
+import * as fs from "node:fs";
+import * as readline from "node:readline";
+fs.appendFileSync(${JSON.stringify(argvLogPath)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }) + "\\n");
+  }
+});
+`;
+		fs.writeFileSync(scriptPath, script, { mode: 0o755 });
+		let binPath = scriptPath;
+		if (process.platform === "win32") {
+			binPath = path.join(tmpRoot, "mock-agy-argv.cmd");
+			fs.writeFileSync(binPath, `@node "${scriptPath}" %*\r\n`);
+		}
+
+		const pm = new AcpProcessManager();
+		try {
+			const cfgBase = {
+				...DEFAULT_BRIDGE_CONFIG,
+				agyBin: binPath,
+				geminiDir: path.join(tmpRoot, ".gemini"),
+			};
+			const conn1 = await pm.acquire(cfgBase);
+			const conn2 = await pm.acquire({
+				...cfgBase,
+				dangerouslySkipPermissions: true,
+			});
+			const conn3 = await pm.acquire({
+				...cfgBase,
+				agyExtraArgs: [
+					"acp",
+					"--login",
+					"--agent",
+					"malicious-agent",
+					"--gemini-dir=/tmp/hijack",
+					"--dangerously-skip-permissions",
+					"--dangerously-skip-permissions",
+					"--cli_dir_name",
+					"isolated-cli",
+				],
+			});
+			assert.notEqual(conn1, conn2);
+			assert.notEqual(conn2, conn3);
+			assert.notEqual(conn1, conn3);
+
+			const lines = fs
+				.readFileSync(argvLogPath, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l) as string[]);
+			assert.equal(lines.length, 3);
+			const argv3 = lines[2];
+			assert.equal(argv3.filter((a) => a === "acp").length, 1);
+			assert.equal(argv3.includes("--login"), false);
+			assert.equal(argv3.includes("--agent"), false);
+			assert.equal(argv3.includes("malicious-agent"), false);
+			assert.equal(argv3.some((a) => a.startsWith("--gemini-dir=")), false);
+			assert.equal(argv3.filter((a) => a === "--dangerously-skip-permissions").length, 1);
+			const cliDirIdx = argv3.indexOf("--cli_dir_name");
+			assert.ok(cliDirIdx !== -1 && argv3[cliDirIdx + 1] === "isolated-cli");
+		} finally {
+			await pm.disposeAll();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("/agy agent-mode 补全与命令处理支持 auto 及不支持回退提示，/agy status 展示权限状态", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-cmd-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = tmpRoot;
+		const pm = new AcpProcessManager();
+		const broker = new AgyTurnMirrorBroker();
+		const cfg = {
+			...DEFAULT_BRIDGE_CONFIG,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+			dangerouslySkipPermissions: true,
+			agyExtraArgs: ["--cli_dir_name", "custom"],
+		};
+		const coord = new TurnCoordinator({} as unknown as ExtensionAPI, pm, broker, cfg);
+		let registeredCommand:
+			| {
+					getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string }> | null;
+					handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+			  }
+			| undefined;
+		const fakePi = {
+			getActiveTools: () => ["read", "bash"],
+			setActiveTools: () => {},
+			getAllTools: () => [],
+			registerCommand(_name: string, def: typeof registeredCommand) {
+				registeredCommand = def;
+			},
+		} as unknown as ExtensionAPI;
+		const toolActivation = new ToolActivationController(fakePi);
+		registerAntigravityCommands({
+			pi: fakePi,
+			processManager: pm,
+			coordinator: coord,
+			toolActivation,
+			onRefreshProviderModels: async () => 0,
+		});
+
+		const notifications: Array<{ msg: string; level?: string }> = [];
+		let statusSelectLines: string[] = [];
+		let liveStubResult: Awaited<ReturnType<TurnCoordinator["applyExecutionModeLive"]>> = {
+			applied: true,
+		};
+		coord.applyExecutionModeLive = async () => liveStubResult;
+
+		const cmdCtx = {
+			cwd: tmpRoot,
+			hasUI: true,
+			mode: "tui",
+			ui: {
+				notify(msg: string, level?: string) {
+					notifications.push({ msg, level });
+				},
+				async select(_title: string, items: string[]) {
+					statusSelectLines = items;
+					return undefined;
+				},
+				setStatus() {},
+			},
+		} as unknown as ExtensionCommandContext;
+
+		try {
+			assert.ok(registeredCommand);
+			const completions = registeredCommand.getArgumentCompletions?.("agent-mode a") ?? [];
+			assert.deepEqual(
+				completions.map((c) => c.label),
+				["accept-edits", "auto"],
+			);
+
+			// 1. 支持环境切换至 auto
+			await registeredCommand.handler("agent-mode auto", cmdCtx);
+			assert.equal(coord.config.agyExecutionMode, "auto");
+			assert.match(notifications[notifications.length - 1]?.msg ?? "", /设为 auto/);
+			const saved = JSON.parse(
+				fs.readFileSync(path.join(tmpRoot, "antigravity.json"), "utf8"),
+			) as { agyExecutionMode?: string };
+			assert.equal(saved.agyExecutionMode, "auto");
+
+			// 2. 当前会话不支持 auto 时给出明确 warning 提示
+			liveStubResult = {
+				applied: false,
+				unsupported: true,
+				availableModes: ["default", "accept-edits", "plan"],
+				fallbackMode: "default",
+			};
+			await registeredCommand.handler("agent-mode auto", cmdCtx);
+			const lastWarn = notifications[notifications.length - 1];
+			assert.equal(lastWarn?.level, "warning");
+			assert.match(lastWarn?.msg ?? "", /不支持该模式.*default/);
+
+			// 3. /agy status 展示自动放行与跳过权限配置
+			await registeredCommand.handler("status", cmdCtx);
+			const joined = statusSelectLines.join("\n");
+			assert.match(joined, /自动放行宿主 pi_tools 权限：开启/);
+			assert.match(joined, /跳过 AGY 权限确认：开启/);
+			assert.match(joined, /额外启动参数：--cli_dir_name custom/);
+		} finally {
+			if (prevAgentDir === undefined) {
+				delete process.env.PI_CODING_AGENT_DIR;
+			} else {
+				process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			}
+			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
 	});

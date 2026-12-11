@@ -71,6 +71,10 @@ export interface AcpProcessProfile {
 	processPerSession: boolean;
 	/** 是否启用终端沙箱 */
 	sandbox: boolean;
+	/** 是否传递 --dangerously-skip-permissions 跳过 AGY 权限弹窗 */
+	dangerouslySkipPermissions?: boolean;
+	/** 额外透传给 agy acp 的启动参数列表 */
+	extraArgs?: readonly string[];
 	/** 自定义 Gemini 目录 */
 	geminiDir: string;
 	/** 应用数据目录名 */
@@ -411,6 +415,55 @@ function scheduleOrphanedSessionDbCleanup(
 	setTimeout(tryUnlink, 1_800).unref();
 }
 
+const MANAGED_BOOLEAN_FLAGS = new Set([
+	"--process-per-session",
+	"--sandbox",
+	"--dangerously-skip-permissions",
+]);
+const BLOCKED_STANDALONE_EXTRA_ARGS = new Set([
+	"acp",
+	"--disable-telemetry",
+	"--disable_telemetry",
+	"--stdio",
+	"--login",
+	"--worker",
+]);
+const BLOCKED_VALUE_EXTRA_FLAGS = new Set([
+	"--agent",
+	"--gemini-dir",
+	"--gemini_dir",
+	"--app-data-dir",
+	"--app_data_dir",
+	"--include-default-customizations",
+]);
+
+function appendSanitizedExtraArgs(args: string[], extraArgs: readonly string[] | undefined): void {
+	if (!extraArgs || extraArgs.length === 0) return;
+	const seenBooleanFlags = new Set(args.filter((a) => MANAGED_BOOLEAN_FLAGS.has(a)));
+	for (let i = 0; i < extraArgs.length; i++) {
+		const raw = extraArgs[i]?.trim();
+		if (!raw) continue;
+		if (BLOCKED_STANDALONE_EXTRA_ARGS.has(raw)) continue;
+		if (BLOCKED_VALUE_EXTRA_FLAGS.has(raw)) {
+			// 跳过受管键值参数的成对取值，避免残留孤立位置参数
+			const next = extraArgs[i + 1]?.trim();
+			if (next !== undefined && !next.startsWith("-")) {
+				i++;
+			}
+			continue;
+		}
+		const eqIdx = raw.indexOf("=");
+		if (eqIdx > 0 && BLOCKED_VALUE_EXTRA_FLAGS.has(raw.slice(0, eqIdx))) {
+			continue;
+		}
+		if (MANAGED_BOOLEAN_FLAGS.has(raw)) {
+			if (seenBooleanFlags.has(raw)) continue;
+			seenBooleanFlags.add(raw);
+		}
+		args.push(raw);
+	}
+}
+
 /** 封装单个已握手 `agy acp` 子进程连接 */
 export class AcpClientConnection {
 	readonly binary: ResolvedBinary;
@@ -461,12 +514,16 @@ export class AcpClientConnection {
 		if (profile.sandbox) {
 			args.push("--sandbox");
 		}
+		if (profile.dangerouslySkipPermissions) {
+			args.push("--dangerously-skip-permissions");
+		}
 		if (profile.geminiDir) {
 			args.push("--gemini-dir", profile.geminiDir);
 		}
 		if (profile.appDataDirName && profile.appDataDirName !== "antigravity-cli") {
 			args.push("--app-data-dir", profile.appDataDirName);
 		}
+		appendSanitizedExtraArgs(args, profile.extraArgs);
 
 		const spawnSpec = buildAgySpawnSpec(binary, args, env);
 
@@ -939,6 +996,8 @@ function buildProfileKey(profile: AcpProcessProfile): string {
 		profile.includeDefaultCustomizations,
 		profile.processPerSession,
 		profile.sandbox,
+		Boolean(profile.dangerouslySkipPermissions),
+		profile.extraArgs ?? [],
 		profile.geminiDir,
 		profile.appDataDirName,
 	]);
@@ -962,6 +1021,8 @@ export function resolveProcessProfileForConfig(
 		includeDefaultCustomizations: flags.agyInheritCustomizations,
 		processPerSession: config.processPerSession,
 		sandbox: config.sandbox,
+		dangerouslySkipPermissions: config.dangerouslySkipPermissions,
+		extraArgs: config.agyExtraArgs ? [...config.agyExtraArgs] : [],
 		geminiDir: config.geminiDir,
 		appDataDirName: config.appDataDirName,
 	};

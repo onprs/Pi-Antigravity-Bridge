@@ -12,7 +12,7 @@ export type AutoBoolean = boolean | "auto";
 export type PiMcpBridgeStrategy = "via-host" | "direct-config";
 
 /** AGY 原生执行权限策略（对应 ACP configId="mode"） */
-export type AgyExecutionMode = "default" | "accept-edits" | "plan";
+export type AgyExecutionMode = "default" | "accept-edits" | "plan" | "auto";
 
 /** 公开配置文件与内存态完整配置结构 */
 export interface BridgeConfig {
@@ -42,6 +42,12 @@ export interface BridgeConfig {
 	enableSqliteFork: boolean;
 	/** 是否启用 AGY 终端沙箱 (--sandbox) */
 	sandbox: boolean;
+	/** 是否自动放行来自宿主 pi_tools MCP 的权限请求 */
+	autoApproveHostMcpTools: boolean;
+	/** 是否向 agy acp 透传 --dangerously-skip-permissions 以跳过全部权限确认弹窗 */
+	dangerouslySkipPermissions: boolean;
+	/** 额外透传给 agy acp 的启动参数列表 */
+	agyExtraArgs?: string[];
 	/** MCP 工具调用预取消剥离阈值（毫秒，需小于 AGY 180000ms 硬上限） */
 	mcpHoldLimitMs: number;
 	/** 自定义 agy 可执行文件路径 */
@@ -76,6 +82,8 @@ export const DEFAULT_BRIDGE_CONFIG: Readonly<BridgeConfig> = {
 	processPerSession: true,
 	enableSqliteFork: true,
 	sandbox: false,
+	autoApproveHostMcpTools: true,
+	dangerouslySkipPermissions: false,
 	mcpHoldLimitMs: 165_000,
 	geminiDir: path.join(os.homedir(), ".gemini"),
 	appDataDirName: "antigravity-cli",
@@ -83,7 +91,7 @@ export const DEFAULT_BRIDGE_CONFIG: Readonly<BridgeConfig> = {
 
 const VALID_TOOL_MODES = new Set<ToolMode>(["pi-tools", "agy-tools", "hybrid"]);
 const VALID_STRATEGIES = new Set<PiMcpBridgeStrategy>(["via-host", "direct-config"]);
-const VALID_EXEC_MODES = new Set<AgyExecutionMode>(["default", "accept-edits", "plan"]);
+const VALID_EXEC_MODES = new Set<AgyExecutionMode>(["default", "accept-edits", "plan", "auto"]);
 
 /** 解析 Pi 全局 Agent 配置目录（遵循 PI_CODING_AGENT_DIR 覆盖约定） */
 export function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -186,6 +194,20 @@ function applyRawConfigObject(base: BridgeConfig, raw: Record<string, unknown>):
 	next.processPerSession = parseStrictBoolean(raw.processPerSession, next.processPerSession);
 	next.enableSqliteFork = parseStrictBoolean(raw.enableSqliteFork, next.enableSqliteFork);
 	next.sandbox = parseStrictBoolean(raw.sandbox, next.sandbox);
+	next.autoApproveHostMcpTools = parseStrictBoolean(
+		raw.autoApproveHostMcpTools,
+		next.autoApproveHostMcpTools,
+	);
+	next.dangerouslySkipPermissions = parseStrictBoolean(
+		raw.dangerouslySkipPermissions,
+		next.dangerouslySkipPermissions,
+	);
+	if (Array.isArray(raw.agyExtraArgs)) {
+		next.agyExtraArgs = raw.agyExtraArgs
+			.filter((item): item is string => typeof item === "string")
+			.map((item) => item.trim())
+			.filter((item) => item.length > 0);
+	}
 
 	if (typeof raw.mcpHoldLimitMs === "number" && Number.isFinite(raw.mcpHoldLimitMs)) {
 		// 限制在 5 秒至 175 秒之间，确保早于 AGY 180 秒硬超时触发安全剥离

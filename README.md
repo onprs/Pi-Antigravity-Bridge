@@ -66,7 +66,7 @@ pi remove npm:pi-antigravity-bridge
 | `/agy` 或 `/agy status` | 查看可执行文件路径、订阅等级、当前模式、桥接状态与上下文占用 |
 | `/agy mode [hybrid \| agy-tools \| pi-tools]` | 查看或切换工具运行模式 |
 | `/agy bridge [mcp \| skills \| agents-md] [on \| off \| auto]` | 控制是否将 Pi 的 MCP、Skills 或 `AGENTS.md` 桥接至 Antigravity |
-| `/agy agent-mode [default \| accept-edits \| plan]` | 在 `agy-tools` 或 `hybrid` 模式下切换 Antigravity 执行权限策略 |
+| `/agy agent-mode [default \| accept-edits \| auto \| plan]` | 在 `agy-tools` 或 `hybrid` 模式下切换 Antigravity 执行权限策略 |
 | `/agy refresh` | 重新探测并刷新当前账号可用的模型列表 |
 | `/agy sessions` | 浏览本机 Antigravity 历史会话并导入为新的 Pi 会话 |
 | `/agy login` / `/agy logout` | 引导执行官方 `agy` 登录或登出当前账号 |
@@ -89,6 +89,8 @@ pi remove npm:pi-antigravity-bridge
   "processPerSession": true,
   "enableSqliteFork": true,
   "sandbox": false,
+  "autoApproveHostMcpTools": true,
+  "dangerouslySkipPermissions": false,
   "mcpHoldLimitMs": 165000
 }
 ```
@@ -98,8 +100,10 @@ pi remove npm:pi-antigravity-bridge
 - `toolMode`：默认工具模式，可选 `"hybrid"`（默认）、`"agy-tools"`、`"pi-tools"`；各模式对应的配额费率路径详见 [配额说明](#配额说明)。
 - `bridgePiMcp` / `bridgePiSkills` / `bridgePiAgentsMd`：设为 `"auto"` 时，在 `pi-tools` 模式下默认开启，在 `agy-tools` 与 `hybrid` 模式下默认关闭；设为 `true` 或 `false` 时在所有模式下强制生效。
 - `shareAgySkillsToPi`：设为 `true` 时，将 `~/.gemini/config/skills` 与项目 `.agents/skills` 中的技能同步提供给 Pi。
-- `agyExecutionMode`：控制 Antigravity 原生工具权限行为，可选 `"default"`（按规则询问）、`"accept-edits"`（自动批准工作区文件修改）、`"plan"`（先规划后执行）。
+- `agyExecutionMode`：控制 Antigravity 原生工具权限行为，可选 `"default"`（按规则询问）、`"accept-edits"`（自动批准工作区文件修改）、`"auto"`（在支持该模式的环境中自动批准编辑与安全命令，不可逆操作前询问）、`"plan"`（先规划后执行）。
 - `sandbox`：设为 `true` 时启用 Antigravity 终端沙箱。
+- `autoApproveHostMcpTools`：设为 `true`（默认）时，自动放行 Pi 暴露给 Antigravity 的宿主工具权限请求，保留 Antigravity 原生工具及外部服务的授权弹窗；设为 `false` 时恢复对宿主工具的逐次询问。
+- `dangerouslySkipPermissions`：设为 `true` 时向 `agy acp` 传入 `--dangerously-skip-permissions`，跳过 Antigravity 全部工具授权确认；也可通过 `agyExtraArgs`（字符串数组）追加其他 `agy acp` 启动参数。
 
 ### 环境变量
 

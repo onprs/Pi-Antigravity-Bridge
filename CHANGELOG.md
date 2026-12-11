@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.1.24] - 2026-12-11
+
+### Added
+
+- 新增 `autoApproveHostMcpTools` 配置项（默认开启），自动放行 Pi 暴露给 Antigravity 的宿主工具权限请求，同时保留 Antigravity 原生工具与外部 MCP 服务的授权确认弹窗。
+- 新增 `dangerouslySkipPermissions` 与 `agyExtraArgs` 配置项，支持在启动 `agy acp` 时传入 `--dangerously-skip-permissions` 及其他自定义启动参数。
+- `agyExecutionMode` 与 `/agy agent-mode` 新增 `"auto"` 执行模式支持，在支持该模式的环境中同步切换并在状态栏展示实际生效模式，在不支持的环境中回退并给出提示。
+
 ## [0.1.23] - 2026-12-07
 
 ### Fixed

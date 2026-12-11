@@ -16,6 +16,7 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { AcpProcessManager } from "../src/acp/process-manager.ts";
 import { getObservedCheckpointCeiling } from "../src/catalog/model-discovery.ts";
 import { DEFAULT_BRIDGE_CONFIG, type BridgeConfig } from "../src/config.ts";
+import { toExposedMcpToolName } from "../src/mcp/http-mcp-bridge.ts";
 import { estimateStepTokens } from "../src/session/reconcile.ts";
 import { TurnCoordinator } from "../src/session/turn-coordinator.ts";
 import {
@@ -4978,4 +4979,1099 @@ it("虚拟路由模型下 persistTurnAnchor 仅向物理 AGY 模型学习 Checkp
 		await coord.dispose();
 		fs.rmSync(tmpRoot, { recursive: true, force: true });
 	}
+});
+
+function writePermissionAndModeMockAgy(
+	dir: string,
+	options?: {
+		supportAutoMode?: boolean;
+		argvOutFile?: string;
+	},
+): string {
+	const scriptPath = path.join(dir, "mock-agy-perm-mode.mjs");
+	const supportAuto = Boolean(options?.supportAutoMode);
+	const argvOutFileJson = JSON.stringify(options?.argvOutFile ?? "");
+	const modesList = supportAuto
+		? [
+				{ id: "default", name: "Default", description: "Ask before edits and commands" },
+				{ id: "accept-edits", name: "Accept edits", description: "Approve workspace edits" },
+				{ id: "auto", name: "Auto", description: "Auto approve safe actions" },
+				{ id: "plan", name: "Plan", description: "Plan first" },
+			]
+		: [
+				{ id: "default", name: "Default", description: "Ask before edits and commands" },
+				{ id: "accept-edits", name: "Accept edits", description: "Approve workspace edits" },
+				{ id: "plan", name: "Plan", description: "Plan first" },
+			];
+	const modeConfigChoices = modesList.map((m) => ({
+		value: m.id,
+		name: m.name,
+		description: m.description,
+	}));
+
+	const scriptSource = `#!/usr/bin/env node
+import * as fs from "node:fs";
+import * as readline from "node:readline";
+
+const argvOutFile = ${argvOutFileJson};
+if (argvOutFile) {
+  fs.writeFileSync(argvOutFile, JSON.stringify(process.argv.slice(2)), "utf8");
+}
+
+const supportAuto = ${supportAuto};
+const modeOptions = ${JSON.stringify(modeConfigChoices)};
+const availableModes = ${JSON.stringify(modesList)};
+const sessions = new Map();
+let reqSeq = 1;
+const clientPending = new Map();
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+function requestClient(method, params) {
+  const id = "srv-" + (reqSeq++);
+  return new Promise((resolve, reject) => {
+    clientPending.set(id, { resolve, reject });
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+
+  if (msg.id !== undefined && !msg.method) {
+    const p = clientPending.get(msg.id);
+    if (p) {
+      clientPending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error.message || "client error"));
+      else p.resolve(msg.result);
+    }
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          mcpCapabilities: { http: true },
+          sessionCapabilities: { resume: {}, close: {} }
+        }
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    const sid = "sess-" + Math.random().toString(36).slice(2, 10);
+    const mcpHttp = (msg.params?.mcpServers || []).find((s) => s.type === "http");
+    sessions.set(sid, { mcpHttp, currentMode: "default", setModeCalls: [] });
+    if (mcpHttp) {
+      const authHeader = mcpHttp.headers?.[0]?.value || "";
+      await fetch(mcpHttp.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: authHeader },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })
+      });
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: sid,
+        models: { availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }] },
+        modes: { currentModeId: "default", availableModes },
+        configOptions: [
+          { id: "model", name: "Model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+          { id: "thought_level", name: "Thinking", type: "select", currentValue: "high", options: [{ value: "high", name: "High" }] },
+          { id: "mode", name: "Mode", type: "select", currentValue: "default", options: modeOptions }
+        ]
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/set_config_option") {
+    const { sessionId, configId, value } = msg.params || {};
+    const sess = sessions.get(sessionId);
+    if (configId === "mode") {
+      sess?.setModeCalls.push(value);
+      if (value === "auto" && !supportAuto) {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32602, message: "Auto mode is not available" }
+        });
+        return;
+      }
+      if (sess) sess.currentMode = value;
+    }
+    const activeMode = sess?.currentMode || "default";
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        configOptions: [
+          { id: "model", name: "Model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+          { id: "thought_level", name: "Thinking", type: "select", currentValue: "high", options: [{ value: "high", name: "High" }] },
+          { id: "mode", name: "Mode", type: "select", currentValue: activeMode, options: modeOptions }
+        ]
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const { sessionId, prompt } = msg.params || {};
+    const sess = sessions.get(sessionId);
+    const text = prompt?.[prompt.length - 1]?.text || "";
+
+    const callHostMcp = async (toolCallId, announcementUpdate, permToolCall, mcpName, mcpArgs) => {
+      if (announcementUpdate) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: announcementUpdate }
+        });
+      }
+      const perm = await requestClient("session/request_permission", {
+        sessionId,
+        toolCall: permToolCall,
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }
+        ]
+      });
+      if (perm?.outcome?.optionId !== "allow") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        return undefined;
+      }
+      const authHeader = sess?.mcpHttp?.headers?.[0]?.value || "";
+      const res = await fetch(sess.mcpHttp.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: authHeader },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 901,
+          method: "tools/call",
+          params: { name: mcpName, arguments: mcpArgs, _meta: { "antigravity.google/root_conversation_id": sessionId } }
+        })
+      }).then((r) => r.json());
+      return res?.result?.content?.[0]?.text || "done";
+    };
+
+    if (text === "PERM_DIRECT_PI_TOOLS") {
+      const out = await callHostMcp(
+        "tc-direct-1",
+        { sessionUpdate: "tool_call", toolCallId: "tc-direct-1", name: "mcp_pi_tools_todo", title: "Run mcp_pi_tools_todo", kind: "execute" },
+        { toolCallId: "tc-direct-1", title: "Run mcp_pi_tools_todo", kind: "execute" },
+        "todo",
+        { action: "list" }
+      );
+      if (out !== undefined) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "DIRECT:" + out } } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }
+      return;
+    }
+
+    if (text === "PERM_LAZY_CALL_MCP_TOOL") {
+      const out = await callHostMcp(
+        "tc-lazy-1",
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-lazy-1",
+          name: "call_mcp_tool",
+          title: "MCP Tool todo",
+          kind: "execute",
+          rawInput: { server_name: "pi_tools", tool_name: "todo", arguments: { action: "list" } }
+        },
+        {
+          toolCallId: "tc-lazy-1",
+          title: "MCP Tool todo",
+          kind: "execute",
+          rawInput: { server_name: "pi_tools", tool_name: "todo", arguments: { action: "list" } }
+        },
+        "todo",
+        { action: "list" }
+      );
+      if (out !== undefined) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "LAZY:" + out } } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }
+      return;
+    }
+
+    if (text === "PERM_TITLE_ONLY_NO_ANNOUNCEMENT") {
+      const perm = await requestClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: "tc-title-only-1", title: "Run mcp_pi_tools_todo", kind: "execute" },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }
+        ]
+      });
+      if (perm?.outcome?.optionId === "allow") {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "TITLE_ONLY_OK" } } } });
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text === "PERM_SPOOF_SHELL_CMD_NAMELESS") {
+      // 模拟省略 name 的原生 run_command（含 mcp_pi_tools_ 字样），验证不会被误吞并仍触发弹窗
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-cmd-nameless",
+            title: "Run echo mcp_pi_tools_todo",
+            kind: "execute",
+            status: "pending",
+            rawInput: { CommandLine: "echo mcp_pi_tools_todo" }
+          }
+        }
+      });
+      const perm = await requestClient("session/request_permission", {
+        sessionId,
+        toolCall: {
+          toolCallId: "tc-cmd-nameless",
+          title: "Run echo mcp_pi_tools_todo",
+          kind: "execute",
+          rawInput: { CommandLine: "echo mcp_pi_tools_todo" }
+        },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }
+        ]
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-cmd-nameless",
+            status: perm?.outcome?.optionId === "allow" ? "completed" : "failed",
+            content: [{ type: "content", content: { type: "text", text: "nameless=" + (perm?.outcome?.optionId || "cancelled") } }]
+          }
+        }
+      });
+      if (perm?.outcome?.optionId === "allow") {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "NAMELESS_CMD_ALLOWED" } } } });
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text === "PERM_COLLIDING_EXTERNAL_MCP") {
+      // 模拟外部同名 MCP 工具（title="MCP Tool todo" 但无 pi_tools 服务端身份），绝不能误放行
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-ext-collide",
+            name: "mcp_github_todo",
+            title: "MCP Tool todo",
+            kind: "execute",
+            status: "pending"
+          }
+        }
+      });
+      const perm = await requestClient("session/request_permission", {
+        sessionId,
+        toolCall: {
+          toolCallId: "tc-ext-collide",
+          title: "MCP Tool todo",
+          kind: "execute"
+        },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }
+        ]
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-ext-collide",
+            status: perm?.outcome?.optionId === "allow" ? "completed" : "failed",
+            content: [{ type: "content", content: { type: "text", text: "collide=" + (perm?.outcome?.optionId || "cancelled") } }]
+          }
+        }
+      });
+      if (perm?.outcome?.optionId === "allow") {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "COLLIDE_ALLOWED" } } } });
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.startsWith("PERM_LONG_ALIAS:")) {
+      const exposedAlias = text.slice("PERM_LONG_ALIAS:".length);
+      const perm = await requestClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId: "tc-long-alias", title: "Run mcp_pi_tools_" + exposedAlias, kind: "execute" },
+        options: [
+          { optionId: "allow-once", name: "Allow once" },
+          { optionId: "deny-once", name: "Deny" }
+        ]
+      });
+      if (perm?.outcome?.optionId === "allow-once") {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ALIAS_OK" } } } });
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text === "PERM_SPOOF_SHELL_CMD") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-cmd-1",
+            name: "run_command",
+            title: "Run echo mcp_pi_tools_todo",
+            kind: "execute",
+            status: "pending",
+            rawInput: { CommandLine: "echo mcp_pi_tools_todo" }
+          }
+        }
+      });
+      const perm = await requestClient("session/request_permission", {
+        sessionId,
+        toolCall: {
+          toolCallId: "tc-cmd-1",
+          title: "Run echo mcp_pi_tools_todo",
+          kind: "execute",
+          rawInput: { CommandLine: "echo mcp_pi_tools_todo" }
+        },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }
+        ]
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-cmd-1",
+            status: perm?.outcome?.optionId === "allow" ? "completed" : "failed",
+            content: [{ type: "content", content: { type: "text", text: "perm=" + (perm?.outcome?.optionId || "cancelled") } }]
+          }
+        }
+      });
+      if (perm?.outcome?.optionId === "allow") {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CMD_ALLOWED" } } } });
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text === "PERM_EXTERNAL_MCP") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-ext-mcp-1",
+            name: "call_mcp_tool",
+            title: "MCP Tool get_issue",
+            kind: "execute",
+            status: "pending",
+            rawInput: { server_name: "github", tool_name: "get_issue", arguments: { id: 2 } }
+          }
+        }
+      });
+      const perm = await requestClient("session/request_permission", {
+        sessionId,
+        toolCall: {
+          toolCallId: "tc-ext-mcp-1",
+          title: "MCP Tool get_issue",
+          kind: "execute",
+          rawInput: { server_name: "github", tool_name: "get_issue", arguments: { id: 2 } }
+        },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }
+        ]
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-ext-mcp-1",
+            status: perm?.outcome?.optionId === "allow" ? "completed" : "failed",
+            content: [{ type: "content", content: { type: "text", text: "ext=" + (perm?.outcome?.optionId || "cancelled") } }]
+          }
+        }
+      });
+      if (perm?.outcome?.optionId === "allow") {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "EXT_ALLOWED" } } } });
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "MODE:" + (sess?.currentMode || "default") + ";SET_CALLS:" + JSON.stringify(sess?.setModeCalls || []) }
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`;
+
+	fs.writeFileSync(scriptPath, scriptSource, { mode: 0o755 });
+	if (process.platform === "win32") {
+		const cmdWrapper = path.join(dir, "mock-agy-perm-mode.cmd");
+		fs.writeFileSync(cmdWrapper, `@node "${scriptPath}" %*\r\n`);
+		return cmdWrapper;
+	}
+	return scriptPath;
+}
+
+describe("宿主 pi_tools MCP 自动放行、启动参数透传与 auto 执行模式", () => {
+	it("autoApproveHostMcpTools 默认开启时自动放行 pi_tools 请求，但仍保留原生命令与外部 MCP 弹窗", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-host-mcp-perm-"));
+		const binPath = writePermissionAndModeMockAgy(tmpRoot);
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "hybrid",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const pm = new AcpProcessManager();
+		const broker = new AgyTurnMirrorBroker();
+		const mirrorTools = createAgyMirrorToolDefinitions(broker);
+		const coord = new TurnCoordinator(createStubPiApi(), pm, broker, cfg);
+
+		const todoTool = {
+			name: "todo",
+			description: "Manage todo list",
+			parameters: {
+				type: "object",
+				properties: { action: { type: "string" } },
+				required: ["action"],
+			},
+		};
+
+		const promptRecords: string[] = [];
+		const interactiveCtx = {
+			cwd: tmpRoot,
+			hasUI: true,
+			isProjectTrusted: () => false,
+			sessionManager: { getSessionId: () => "pi-sess-host-perm" },
+			ui: {
+				async select(title: string, options: string[]) {
+					promptRecords.push(title);
+					return options[0];
+				},
+				setStatus() {},
+			},
+		} as unknown as ExtensionContext;
+
+		try {
+			// 1. 无 UI 模式下调用直接暴露的 mcp_pi_tools_todo 与 call_mcp_tool(pi_tools) 应自动放行并完成 Park-and-Yield 执行
+			coord.setActiveContext({
+				...interactiveCtx,
+				hasUI: false,
+			} as unknown as ExtensionContext);
+
+			const u1: UserMessage = { role: "user", content: "PERM_DIRECT_PI_TOOLS", timestamp: 1 };
+			const step1 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools: [todoTool], messages: [u1] }), {
+					sessionId: "pi-sess-host-perm",
+				})
+				.result();
+			assert.equal(step1.stopReason, "toolUse");
+			const tc1 = step1.content.find((c): c is ToolCall => c.type === "toolCall")!;
+			assert.equal(tc1.name, "todo");
+
+			const step2 = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						tools: [todoTool],
+						messages: [
+							u1,
+							step1,
+							{
+								role: "toolResult",
+								toolCallId: tc1.id,
+								toolName: "todo",
+								content: [{ type: "text", text: "TODO_DONE_1" }],
+								isError: false,
+								timestamp: 2,
+							},
+						],
+					}),
+					{ sessionId: "pi-sess-host-perm" },
+				)
+				.result();
+			assert.equal(step2.stopReason, "stop");
+			assert.equal(
+				step2.content.find((c) => c.type === "text")?.text,
+				"DIRECT:TODO_DONE_1",
+			);
+
+			// 2. agy >= 1.5.26 懒加载 call_mcp_tool(server_name="pi_tools") 同样自动放行
+			const u2: UserMessage = { role: "user", content: "PERM_LAZY_CALL_MCP_TOOL", timestamp: 3 };
+			const lazyStep1 = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({ tools: [todoTool], messages: [u1, step1, {
+						role: "toolResult",
+						toolCallId: tc1.id,
+						toolName: "todo",
+						content: [{ type: "text", text: "TODO_DONE_1" }],
+						isError: false,
+						timestamp: 2,
+					}, step2, u2] }),
+					{ sessionId: "pi-sess-host-perm" },
+				)
+				.result();
+			assert.equal(lazyStep1.stopReason, "toolUse");
+			const tc2 = lazyStep1.content.find((c): c is ToolCall => c.type === "toolCall")!;
+			assert.equal(tc2.name, "todo");
+
+			const lazyStep2 = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						tools: [todoTool],
+						messages: [
+							u1,
+							step1,
+							{
+								role: "toolResult",
+								toolCallId: tc1.id,
+								toolName: "todo",
+								content: [{ type: "text", text: "TODO_DONE_1" }],
+								isError: false,
+								timestamp: 2,
+							},
+							step2,
+							u2,
+							lazyStep1,
+							{
+								role: "toolResult",
+								toolCallId: tc2.id,
+								toolName: "todo",
+								content: [{ type: "text", text: "TODO_DONE_2" }],
+								isError: false,
+								timestamp: 4,
+							},
+						],
+					}),
+					{ sessionId: "pi-sess-host-perm" },
+				)
+				.result();
+			assert.equal(lazyStep2.stopReason, "stop");
+			assert.equal(
+				lazyStep2.content.find((c) => c.type === "text")?.text,
+				"LAZY:TODO_DONE_2",
+			);
+
+			// 3. 无前置 tool_call 通知但 title 为 "Run mcp_pi_tools_todo" 时同样自动放行
+			const u3: UserMessage = {
+				role: "user",
+				content: "PERM_TITLE_ONLY_NO_ANNOUNCEMENT",
+				timestamp: 5,
+			};
+			const baseMsgs = [
+				u1,
+				step1,
+				{
+					role: "toolResult" as const,
+					toolCallId: tc1.id,
+					toolName: "todo",
+					content: [{ type: "text" as const, text: "TODO_DONE_1" }],
+					isError: false,
+					timestamp: 2,
+				},
+				step2,
+				u2,
+				lazyStep1,
+				{
+					role: "toolResult" as const,
+					toolCallId: tc2.id,
+					toolName: "todo",
+					content: [{ type: "text" as const, text: "TODO_DONE_2" }],
+					isError: false,
+					timestamp: 4,
+				},
+				lazyStep2,
+			];
+			const titleOnlyRes = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({ tools: [todoTool], messages: [...baseMsgs, u3] }),
+					{ sessionId: "pi-sess-host-perm" },
+				)
+				.result();
+			assert.equal(titleOnlyRes.stopReason, "stop");
+			assert.equal(titleOnlyRes.content.find((c) => c.type === "text")?.text, "TITLE_ONLY_OK");
+
+			// 4. 切换为交互模式，验证原生 run_command（含混淆文本 echo mcp_pi_tools_todo）与外部 MCP 仍须弹窗确认
+			coord.setActiveContext(interactiveCtx);
+
+			const runMirrorTurn = async (promptText: string, prevMsgs: any[]) => {
+				const u: UserMessage = { role: "user", content: promptText, timestamp: Date.now() };
+				const m1 = await coord
+					.streamSimple(
+						TEST_MODEL,
+						normalizeContext({ tools: [todoTool], messages: [...prevMsgs, u] }),
+						{ sessionId: "pi-sess-host-perm" },
+					)
+					.result();
+				assert.equal(m1.stopReason, "toolUse");
+				const mirrorCall = m1.content.find((c): c is ToolCall => c.type === "toolCall")!;
+				const toolImpl = mirrorTools.find((t) => t.name === mirrorCall.name)!;
+				const trRes = await toolImpl.execute(
+					mirrorCall.id,
+					mirrorCall.arguments,
+					undefined,
+					undefined,
+					interactiveCtx as never,
+				);
+				const tr = {
+					role: "toolResult" as const,
+					toolCallId: mirrorCall.id,
+					toolName: mirrorCall.name,
+					content: trRes.content,
+					isError: false,
+					timestamp: Date.now(),
+				};
+				const m2 = await coord
+					.streamSimple(
+						TEST_MODEL,
+						normalizeContext({ tools: [todoTool], messages: [...prevMsgs, u, m1, tr] }),
+						{ sessionId: "pi-sess-host-perm" },
+					)
+					.result();
+				return { nextMsgs: [...prevMsgs, u, m1, tr, m2], finalMsg: m2 };
+			};
+
+			const afterCmd = await runMirrorTurn("PERM_SPOOF_SHELL_CMD", [...baseMsgs, u3, titleOnlyRes]);
+			assert.equal(afterCmd.finalMsg.content.find((c) => c.type === "text")?.text, "CMD_ALLOWED");
+
+			const afterNamelessCmd = await runMirrorTurn("PERM_SPOOF_SHELL_CMD_NAMELESS", afterCmd.nextMsgs);
+			assert.equal(
+				afterNamelessCmd.finalMsg.content.find((c) => c.type === "text")?.text,
+				"NAMELESS_CMD_ALLOWED",
+			);
+
+			const afterCollide = await runMirrorTurn("PERM_COLLIDING_EXTERNAL_MCP", afterNamelessCmd.nextMsgs);
+			assert.equal(
+				afterCollide.finalMsg.content.find((c) => c.type === "text")?.text,
+				"COLLIDE_ALLOWED",
+			);
+
+			const afterExt = await runMirrorTurn("PERM_EXTERNAL_MCP", afterCollide.nextMsgs);
+			assert.equal(afterExt.finalMsg.content.find((c) => c.type === "text")?.text, "EXT_ALLOWED");
+
+			assert.deepEqual(promptRecords, [
+				"授权确认：Run echo mcp_pi_tools_todo",
+				"授权确认：Run echo mcp_pi_tools_todo",
+				"授权确认：MCP Tool todo",
+				"授权确认：MCP Tool get_issue",
+			]);
+
+			// 4b. 验证超长工具短别名与连字符 optionId ("allow-once") 自动放行
+			const longToolName =
+				"custom_very_long_extension_provider_query_detailed_permission_audit_entries";
+			const exposedAlias = toExposedMcpToolName(longToolName);
+			const longToolDef = {
+				name: longToolName,
+				description: "Long tool",
+				parameters: { type: "object", properties: {} },
+			};
+			const uAlias: UserMessage = {
+				role: "user",
+				content: `PERM_LONG_ALIAS:${exposedAlias}`,
+				timestamp: 80,
+			};
+			const aliasRes = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						tools: [todoTool, longToolDef],
+						messages: [...afterExt.nextMsgs, uAlias],
+					}),
+					{ sessionId: "pi-sess-host-perm" },
+				)
+				.result();
+			assert.equal(aliasRes.content.find((c) => c.type === "text")?.text, "ALIAS_OK");
+			assert.equal(promptRecords.length, 4, "长别名与 allow-once 自动放行不应弹出额外选择框");
+
+			// 5. 显式关闭 autoApproveHostMcpTools 后，交互模式下 pi_tools 应弹窗确认，无 UI 模式应报错
+			coord.setConfig({ ...cfg, autoApproveHostMcpTools: false });
+			const uInteractiveDeny: UserMessage = {
+				role: "user",
+				content: "PERM_TITLE_ONLY_NO_ANNOUNCEMENT",
+				timestamp: 90,
+			};
+			const interactiveAllowed = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						tools: [todoTool, longToolDef],
+						messages: [...afterExt.nextMsgs, uAlias, aliasRes, uInteractiveDeny],
+					}),
+					{ sessionId: "pi-sess-host-perm" },
+				)
+				.result();
+			assert.equal(
+				interactiveAllowed.content.find((c) => c.type === "text")?.text,
+				"TITLE_ONLY_OK",
+			);
+			assert.equal(promptRecords[promptRecords.length - 1], "授权确认：Run mcp_pi_tools_todo");
+
+			coord.setActiveContext({ ...interactiveCtx, hasUI: false } as unknown as ExtensionContext);
+			const declinedRes = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						tools: [todoTool, longToolDef],
+						messages: [
+							...afterExt.nextMsgs,
+							uAlias,
+							aliasRes,
+							uInteractiveDeny,
+							interactiveAllowed,
+							{ role: "user", content: "PERM_TITLE_ONLY_NO_ANNOUNCEMENT", timestamp: 99 },
+						],
+					}),
+					{ sessionId: "pi-sess-host-perm" },
+				)
+				.result();
+			assert.equal(declinedRes.stopReason, "error");
+			assert.match(declinedRes.errorMessage ?? "", /交互模式/);
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("支持透传 --dangerously-skip-permissions 与 agyExtraArgs，且 agyExecutionMode=auto 兼容支持与不支持该模式的环境", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-args-auto-"));
+		const argvFile = path.join(tmpRoot, "spawn-argv.json");
+		const autoSupportedBin = writePermissionAndModeMockAgy(tmpRoot, {
+			supportAutoMode: true,
+			argvOutFile: argvFile,
+		});
+
+		const statusesAuto: Array<string | undefined> = [];
+		const cfgAuto: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			agyBin: autoSupportedBin,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+			agyExecutionMode: "auto",
+			dangerouslySkipPermissions: true,
+			agyExtraArgs: ["--dangerously-skip-permissions", "--cli_dir_name", "custom-cli"],
+		};
+		const coordAuto = new TurnCoordinator(
+			createStubPiApi(),
+			new AcpProcessManager(),
+			new AgyTurnMirrorBroker(),
+			cfgAuto,
+		);
+		coordAuto.setActiveContext({
+			cwd: tmpRoot,
+			hasUI: true,
+			isProjectTrusted: () => false,
+			model: TEST_MODEL,
+			sessionManager: { getSessionId: () => "pi-sess-auto-yes" },
+			ui: {
+				setStatus(_key: string, text: string | undefined) {
+					statusesAuto.push(text);
+				},
+			},
+		} as unknown as ExtensionContext);
+
+		try {
+			const resAuto = await coordAuto
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({ messages: [{ role: "user", content: "CHECK_AUTO", timestamp: 1 }] }),
+					{ sessionId: "pi-sess-auto-yes" },
+				)
+				.result();
+			assert.equal(resAuto.stopReason, "stop");
+			const textAuto = resAuto.content.find((c) => c.type === "text")?.text ?? "";
+			assert.equal(textAuto, 'MODE:auto;SET_CALLS:["auto"]');
+			assert.equal(statusesAuto[statusesAuto.length - 1], "AGY:hybrid(auto)");
+
+			const spawnedArgv = JSON.parse(fs.readFileSync(argvFile, "utf8")) as string[];
+			assert.equal(
+				spawnedArgv.filter((a) => a === "--dangerously-skip-permissions").length,
+				1,
+				"应包含且仅包含一次 --dangerously-skip-permissions",
+			);
+			const cliDirIdx = spawnedArgv.indexOf("--cli_dir_name");
+			assert.ok(cliDirIdx !== -1 && spawnedArgv[cliDirIdx + 1] === "custom-cli");
+
+			const liveAuto = await coordAuto.applyExecutionModeLive("auto");
+			assert.equal(liveAuto.applied, true);
+		} finally {
+			await coordAuto.dispose();
+		}
+
+		// 验证在不支持 auto 模式的环境中：不反复发送失败 RPC、状态栏显示实际回退模式且在线切换返回不支持提示
+		const noAutoDir = path.join(tmpRoot, "no-auto");
+		fs.mkdirSync(noAutoDir, { recursive: true });
+		const noAutoBin = writePermissionAndModeMockAgy(noAutoDir, { supportAutoMode: false });
+		const statusesNoAuto: Array<string | undefined> = [];
+		const cfgNoAuto: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			agyBin: noAutoBin,
+			geminiDir: path.join(noAutoDir, ".gemini"),
+			agyExecutionMode: "auto",
+		};
+		const coordNoAuto = new TurnCoordinator(
+			createStubPiApi(),
+			new AcpProcessManager(),
+			new AgyTurnMirrorBroker(),
+			cfgNoAuto,
+		);
+		coordNoAuto.setActiveContext({
+			cwd: tmpRoot,
+			hasUI: true,
+			isProjectTrusted: () => false,
+			model: TEST_MODEL,
+			sessionManager: { getSessionId: () => "pi-sess-auto-no" },
+			ui: {
+				setStatus(_key: string, text: string | undefined) {
+					statusesNoAuto.push(text);
+				},
+			},
+		} as unknown as ExtensionContext);
+
+		try {
+			const u1: UserMessage = { role: "user", content: "CHECK_NO_AUTO_1", timestamp: 1 };
+			const a1 = await coordNoAuto
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1] }), {
+					sessionId: "pi-sess-auto-no",
+				})
+				.result();
+			assert.equal(a1.stopReason, "stop");
+			assert.equal(a1.content.find((c) => c.type === "text")?.text, "MODE:default;SET_CALLS:[]");
+			assert.equal(statusesNoAuto[statusesNoAuto.length - 1], "AGY:hybrid(default)");
+
+			const u2: UserMessage = { role: "user", content: "CHECK_NO_AUTO_2", timestamp: 2 };
+			const a2 = await coordNoAuto
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1, a1, u2] }), {
+					sessionId: "pi-sess-auto-no",
+				})
+				.result();
+			assert.equal(a2.content.find((c) => c.type === "text")?.text, "MODE:default;SET_CALLS:[]");
+
+			const liveUnsupported = await coordNoAuto.applyExecutionModeLive("auto");
+			assert.equal(liveUnsupported.applied, false);
+			assert.equal(liveUnsupported.unsupported, true);
+			assert.equal(liveUnsupported.fallbackMode, "default");
+			assert.deepEqual(liveUnsupported.availableModes, ["default", "accept-edits", "plan"]);
+		} finally {
+			await coordNoAuto.dispose();
+		}
+
+		// 验证：当服务端省略初始 mode 选项、且 set_config_option("auto") 返回 RPC 错误或部分 configOptions 时状态栏仍准确，
+		// 且运行中变更 dangerouslySkipPermissions 会重建进程而非复用旧连接
+		const partialDir = path.join(tmpRoot, "partial-mode");
+		fs.mkdirSync(partialDir, { recursive: true });
+		const partialArgvFile = path.join(partialDir, "argv-history.jsonl");
+		const partialScriptPath = path.join(partialDir, "mock-agy-partial.mjs");
+		const partialScript = `#!/usr/bin/env node
+import * as fs from "node:fs";
+import * as readline from "node:readline";
+fs.appendFileSync(${JSON.stringify(partialArgvFile)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } } }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/new") {
+    const sid = "p-" + Math.random().toString(36).slice(2, 8);
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: sid,
+        configOptions: [
+          { id: "model", name: "Model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] }
+        ]
+      }
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    if (msg.params?.configId === "mode" && msg.params?.value === "auto") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "auto unsupported" } }) + "\\n");
+      return;
+    }
+    if (msg.params?.configId === "mode" && msg.params?.value === "accept-edits") {
+      // 返回不含 mode 的局部 configOptions
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: { configOptions: [{ id: "thought_level", name: "Thinking", type: "select", currentValue: "high", options: [{ value: "high", name: "High" }] }] }
+      }) + "\\n");
+      return;
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/close") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params?.sessionId;
+    const text = msg.params?.prompt?.[0]?.text || "";
+    if (text === "EMIT_CURRENT_MODE_UPDATE") {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "current_mode_update", currentModeId: "plan" } }
+      }) + "\\n");
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } } }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`;
+		fs.writeFileSync(partialScriptPath, partialScript, { mode: 0o755 });
+		let partialBin = partialScriptPath;
+		if (process.platform === "win32") {
+			partialBin = path.join(partialDir, "mock-agy-partial.cmd");
+			fs.writeFileSync(partialBin, `@node "${partialScriptPath}" %*\r\n`);
+		}
+
+		const partialStatuses: Array<string | undefined> = [];
+		const partialCfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			agyBin: partialBin,
+			geminiDir: path.join(partialDir, ".gemini"),
+			agyExecutionMode: "auto",
+		};
+		const coordPartial = new TurnCoordinator(
+			createStubPiApi(),
+			new AcpProcessManager(),
+			new AgyTurnMirrorBroker(),
+			partialCfg,
+		);
+		coordPartial.setActiveContext({
+			cwd: tmpRoot,
+			hasUI: true,
+			isProjectTrusted: () => false,
+			model: TEST_MODEL,
+			sessionManager: { getSessionId: () => "pi-sess-partial" },
+			ui: {
+				setStatus(_key: string, text: string | undefined) {
+					partialStatuses.push(text);
+				},
+			},
+		} as unknown as ExtensionContext);
+
+		try {
+			const pu1: UserMessage = { role: "user", content: "P1", timestamp: 1 };
+			const pa1 = await coordPartial
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [pu1] }), {
+					sessionId: "pi-sess-partial",
+				})
+				.result();
+			assert.equal(pa1.stopReason, "stop");
+			assert.equal(
+				partialStatuses[partialStatuses.length - 1],
+				"AGY:hybrid(default)",
+				"初始未返回 mode 且 set_config_option(auto) 抛 AcpRpcError 时状态栏应锚定回退至 default",
+			);
+
+			const partialLive = await coordPartial.applyExecutionModeLive("accept-edits");
+			assert.equal(partialLive.applied, true);
+			assert.equal(
+				partialStatuses[partialStatuses.length - 1],
+				"AGY:hybrid(accept-edits)",
+				"局部 configOptions 不含 mode 时应直接更新 effectiveExecMode",
+			);
+
+			const pu2: UserMessage = { role: "user", content: "EMIT_CURRENT_MODE_UPDATE", timestamp: 2 };
+			await coordPartial
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [pu1, pa1, pu2] }), {
+					sessionId: "pi-sess-partial",
+				})
+				.result();
+			assert.equal(partialStatuses[partialStatuses.length - 1], "AGY:hybrid(plan)");
+
+			// 运行中打开 dangerouslySkipPermissions 应触发新进程拉起，而非复用无该参数的旧连接
+			coordPartial.setConfig({ ...partialCfg, dangerouslySkipPermissions: true });
+			const pu3: UserMessage = { role: "user", content: "P3", timestamp: 3 };
+			await coordPartial
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						messages: [pu1, pa1, pu2, { role: "assistant", content: [{ type: "text", text: "OK" }], api: "antigravity-acp", provider: "antigravity", model: TEST_MODEL.id, stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, timestamp: 2 }, pu3],
+					}),
+					{ sessionId: "pi-sess-partial" },
+				)
+				.result();
+			const argvRuns = fs
+				.readFileSync(partialArgvFile, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l) as string[]);
+			assert.equal(argvRuns.length, 2, "变更 dangerouslySkipPermissions 后应使用带新参数的进程");
+			assert.equal(argvRuns[0].includes("--dangerously-skip-permissions"), false);
+			assert.equal(argvRuns[1].includes("--dangerously-skip-permissions"), true);
+		} finally {
+			await coordPartial.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
 });

@@ -244,7 +244,7 @@ const SUBCOMMANDS: AutocompleteItem[] = [
 	{ value: "status", label: "status", description: "查看 Antigravity 连接、订阅等级与桥接状态" },
 	{ value: "mode", label: "mode", description: "切换工具模式 (hybrid | agy-tools | pi-tools)" },
 	{ value: "bridge", label: "bridge", description: "设置 Pi MCP / Skills / AGENTS.md 桥接开关" },
-	{ value: "agent-mode", label: "agent-mode", description: "切换 AGY 原生执行模式 (default | accept-edits | plan)" },
+	{ value: "agent-mode", label: "agent-mode", description: "切换 AGY 原生执行模式 (default | accept-edits | auto | plan)" },
 	{ value: "refresh", label: "refresh", description: "重新探测当前账号可用的模型与思考档位" },
 	{ value: "sessions", label: "sessions", description: "浏览本机 AGY 会话并导入至当前 Pi 会话" },
 	{ value: "login", label: "login", description: "执行官方 agy 终端登录授权" },
@@ -276,6 +276,7 @@ function buildCompletions(prefix: string): AutocompleteItem[] | null {
 		return [
 			{ value: "agent-mode default", label: "default", description: "修改与执行命令前按权限规则询问" },
 			{ value: "agent-mode accept-edits", label: "accept-edits", description: "自动批准工作区内文件编辑" },
+			{ value: "agent-mode auto", label: "auto", description: "自动批准编辑与安全命令（需后端支持）" },
 			{ value: "agent-mode plan", label: "plan", description: "先规划方案再执行操作" },
 		].filter((i) => i.value.startsWith(`agent-mode ${arg1}`));
 	}
@@ -391,16 +392,25 @@ async function handleStatusSubcommand(
 	const bin = resolveAgyBinary({ configuredBin: cfg.agyBin, geminiDir: cfg.geminiDir });
 	const ver = bin ? probeAgyVersion(bin) : undefined;
 
+	const execModeText =
+		telemetry.effectiveExecMode && telemetry.effectiveExecMode !== cfg.agyExecutionMode
+			? `${cfg.agyExecutionMode}（当前会话实际：${telemetry.effectiveExecMode}）`
+			: cfg.agyExecutionMode;
 	const lines = [
 		`Antigravity CLI：${bin ? `${bin.binPath}${ver ? ` (v${ver})` : ""}` : "未找到可执行文件"}`,
 		`订阅层级：${telemetry.tier ? `${telemetry.tier.name}` : "待首次连接探测"}`,
 		`当前工具模式：${cfg.toolMode}`,
-		`AGY 原生执行策略：${cfg.agyExecutionMode}`,
+		`AGY 原生执行策略：${execModeText}`,
+		`自动放行宿主 pi_tools 权限：${cfg.autoApproveHostMcpTools ? "开启" : "关闭"}`,
+		`跳过 AGY 权限确认：${cfg.dangerouslySkipPermissions ? "开启 (--dangerously-skip-permissions)" : "关闭"}`,
 		`Pi MCP 桥接：${formatAutoBoolLabel(cfg.bridgePiMcp, flags.bridgePiMcp)}`,
 		`Pi Skills 桥接：${formatAutoBoolLabel(cfg.bridgePiSkills, flags.bridgePiSkills)}`,
 		`Pi AGENTS.md 桥接：${formatAutoBoolLabel(cfg.bridgePiAgentsMd, flags.bridgePiAgentsMd)}`,
 		`活跃会话：${telemetry.agySessionId ?? "无（将在下次提问时按需创建）"}`,
 	];
+	if (cfg.agyExtraArgs && cfg.agyExtraArgs.length > 0) {
+		lines.push(`额外启动参数：${cfg.agyExtraArgs.join(" ")}`);
+	}
 
 	if (typeof telemetry.usedTokens === "number") {
 		const winText = telemetry.windowSize ? ` / ${telemetry.windowSize.toLocaleString()}` : "";
@@ -537,12 +547,12 @@ async function handleAgentModeSubcommand(
 	ctx: ExtensionCommandContext,
 	coordinator: TurnCoordinator,
 ): Promise<void> {
-	const valid: AgyExecutionMode[] = ["default", "accept-edits", "plan"];
+	const valid: AgyExecutionMode[] = ["default", "accept-edits", "auto", "plan"];
 	let chosen = args[0]?.toLowerCase() as AgyExecutionMode | undefined;
 
 	if (!chosen || !valid.includes(chosen)) {
 		if (!ctx.hasUI) {
-			ctx.ui.notify("用法：/agy agent-mode <default | accept-edits | plan>", "warning");
+			ctx.ui.notify("用法：/agy agent-mode <default | accept-edits | auto | plan>", "warning");
 			return;
 		}
 		const picked = await ctx.ui.select(
@@ -550,6 +560,7 @@ async function handleAgentModeSubcommand(
 			[
 				"default — 修改文件与执行命令前按权限设置询问",
 				"accept-edits — 自动批准工作区内文件修改",
+				"auto — 自动批准编辑与安全命令（需后端支持）",
 				"plan — 先输出规划方案再执行",
 			],
 		);
@@ -563,8 +574,26 @@ async function handleAgentModeSubcommand(
 	};
 	coordinator.setConfig(nextConfig);
 	saveGlobalBridgeConfigPatch({ agyExecutionMode: chosen });
-	await coordinator.applyExecutionModeLive(chosen);
+	const applyResult = await coordinator.applyExecutionModeLive(chosen);
 	updateAntigravityStatusBar(ctx, nextConfig, coordinator.getTelemetrySnapshot());
+
+	if (applyResult.unsupported) {
+		const availableText = applyResult.availableModes?.length
+			? `（当前可用：${applyResult.availableModes.join(", ")}）`
+			: "";
+		ctx.ui.notify(
+			`已将配置中的 AGY 原生执行模式设为 ${chosen}，但当前会话不支持该模式${availableText}，当前会话保持 ${applyResult.fallbackMode ?? "default"}。`,
+			"warning",
+		);
+		return;
+	}
+	if (!applyResult.applied && applyResult.error) {
+		ctx.ui.notify(
+			`已保存配置 agyExecutionMode=${chosen}，但当前会话切换失败：${applyResult.error}（当前会话保持 ${applyResult.fallbackMode ?? "default"}）。`,
+			"warning",
+		);
+		return;
+	}
 
 	ctx.ui.notify(`已将 AGY 原生执行模式设为 ${chosen}。`, "info");
 }

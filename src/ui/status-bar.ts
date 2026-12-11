@@ -14,6 +14,8 @@ export interface RuntimeTelemetrySnapshot {
 	usedTokens?: number;
 	windowSize?: number;
 	backendCompactedRecently?: boolean;
+	/** 当前会话后端实际生效的 AGY 原生执行模式 */
+	effectiveExecMode?: string;
 	/** 当前是否存在正在进行中的 Antigravity 推理轮次 */
 	activeTurn?: boolean;
 	/** 当前仍在后台运行的 Antigravity 原生命令数量 */
@@ -74,12 +76,13 @@ export function updateAntigravityStatusBar(
 	}
 
 	let badge: string;
+	const execMode = telemetry.effectiveExecMode ?? config.agyExecutionMode;
 	if (config.toolMode === "pi-tools") {
 		badge = "AGY:pi-tools";
 	} else if (config.toolMode === "agy-tools") {
-		badge = `AGY:native(${config.agyExecutionMode})`;
+		badge = `AGY:native(${execMode})`;
 	} else {
-		badge = `AGY:hybrid(${config.agyExecutionMode})`;
+		badge = `AGY:hybrid(${execMode})`;
 	}
 
 	if (telemetry.backendCompactedRecently) {
