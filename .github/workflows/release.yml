@@ -10,6 +10,11 @@ on:
         description: "Release tag (e.g. v0.1.0)"
         required: false
         default: "v0.1.0"
+      skip_provenance:
+        description: "Skip npm provenance only in manual emergency recovery"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -19,7 +24,7 @@ jobs:
   release:
     name: Publish and Release
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -37,6 +42,7 @@ jobs:
           cache: "npm"
 
       - name: Upgrade npm
+        continue-on-error: true
         run: npm install -g npm@latest
 
       - name: Install dependencies
@@ -82,4 +88,5 @@ jobs:
         if: ${{ env.NPM_TOKEN != '' }}
         env:
           NODE_AUTH_TOKEN: ${{ env.NPM_TOKEN }}
-        run: npm publish --provenance --access public
+          SKIP_NPM_PROVENANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_provenance == true && 'true' || 'false' }}
+        run: node --experimental-strip-types .github/scripts/publish-npm.ts
