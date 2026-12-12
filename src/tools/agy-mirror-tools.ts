@@ -9,8 +9,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type {
+	AcpElicitationChoiceOption,
 	AcpElicitationCreateParams,
 	AcpElicitationCreateResult,
+	AcpElicitationPropertySchema,
 	AcpRequestPermissionParams,
 	AcpRequestPermissionResult,
 	AcpToolCallContentItem,
@@ -181,6 +183,7 @@ export function classifyAgyToolCall(input: {
 	]);
 
 	const hasDiffBlock = Boolean(input.content?.some((item) => item.type === "diff"));
+	const isAskQuestionCall = lowerName === "ask_question";
 	const isExplicitSubagentTitle =
 		lowerTitle.includes("subagent") ||
 		lowerTitle.includes("swarm") ||
@@ -193,6 +196,8 @@ export function classifyAgyToolCall(input: {
 
 	if (isTaskManagerCall) {
 		mirrorToolName = "agy_task";
+	} else if (isAskQuestionCall || kind === "other") {
+		mirrorToolName = "agy_tool";
 	} else if (isExplicitSubagentTitle) {
 		mirrorToolName = "agy_subagent";
 	} else if (isExplicitReadName) {
@@ -368,16 +373,171 @@ export function stripTerminalSpinnerFrames(text: string): string {
 	return cleanedLines.join("\n");
 }
 
+type ElicitationChoiceValue = string | number | boolean;
+
+interface ElicitationChoiceOption {
+	value: ElicitationChoiceValue;
+	label: string;
+}
+
+interface CompanionOtherField {
+	key: string;
+	schema: AcpElicitationPropertySchema;
+}
+
+const ELICITATION_OTHER_CHOICE_LABEL = "✎ 其他 (自定义输入)...";
+
+function isPrimitiveChoiceValue(val: unknown): val is ElicitationChoiceValue {
+	return typeof val === "string" || typeof val === "number" || typeof val === "boolean";
+}
+
+function extractTitledChoiceOptions(
+	items: readonly AcpElicitationChoiceOption[] | undefined,
+): ElicitationChoiceOption[] {
+	if (!Array.isArray(items)) return [];
+	const parsed: ElicitationChoiceOption[] = [];
+	for (const item of items) {
+		if (!item || typeof item !== "object") continue;
+		const title = typeof item.title === "string" ? item.title.trim() : "";
+		if (isPrimitiveChoiceValue(item.const)) {
+			parsed.push({
+				value: item.const,
+				label: title || String(item.const),
+			});
+		} else if (title.length > 0) {
+			parsed.push({ value: title, label: title });
+		}
+	}
+	return parsed;
+}
+
+function extractEnumChoiceOptions(
+	values: readonly unknown[] | undefined,
+	names: readonly string[] | undefined,
+): ElicitationChoiceOption[] {
+	if (!Array.isArray(values)) return [];
+	const hasMatchingNames = Array.isArray(names) && names.length === values.length;
+	const parsed: ElicitationChoiceOption[] = [];
+	for (let i = 0; i < values.length; i++) {
+		const rawVal = values[i];
+		if (!isPrimitiveChoiceValue(rawVal)) continue;
+		const rawName = hasMatchingNames && typeof names[i] === "string" ? names[i].trim() : "";
+		parsed.push({
+			value: rawVal,
+			label: rawName || String(rawVal),
+		});
+	}
+	return parsed;
+}
+
+/** 从 MCP/ACP Elicitation 字段定义中解析单选或多选候选列表 */
+function extractChoiceSchema(
+	propSchema: AcpElicitationPropertySchema,
+): { multiple: boolean; options: ElicitationChoiceOption[] } | undefined {
+	if (propSchema.type === "array") {
+		const items = propSchema.items;
+		if (!items) return undefined;
+		const options =
+			extractTitledChoiceOptions(items.anyOf).length > 0
+				? extractTitledChoiceOptions(items.anyOf)
+				: extractTitledChoiceOptions(items.oneOf).length > 0
+					? extractTitledChoiceOptions(items.oneOf)
+					: extractEnumChoiceOptions(items.enum, items.enumNames);
+		return options.length > 0 ? { multiple: true, options } : undefined;
+	}
+
+	const options =
+		extractTitledChoiceOptions(propSchema.oneOf).length > 0
+			? extractTitledChoiceOptions(propSchema.oneOf)
+			: extractTitledChoiceOptions(propSchema.anyOf).length > 0
+				? extractTitledChoiceOptions(propSchema.anyOf)
+				: extractEnumChoiceOptions(propSchema.enum, propSchema.enumNames);
+	return options.length > 0 ? { multiple: false, options } : undefined;
+}
+
+/** 为存在重名标题的选项附加区分标识，确保选择器按字符串回传时索引无歧义 */
+function buildDistinctChoiceLabels(options: readonly ElicitationChoiceOption[]): string[] {
+	const counts = new Map<string, number>();
+	for (const opt of options) {
+		counts.set(opt.label, (counts.get(opt.label) ?? 0) + 1);
+	}
+	const seen = new Set<string>();
+	return options.map((opt, idx) => {
+		let label = (counts.get(opt.label) ?? 0) > 1 ? `${opt.label} (${String(opt.value)})` : opt.label;
+		if (seen.has(label)) {
+			label = `${label} #${idx + 1}`;
+		}
+		seen.add(label);
+		return label;
+	});
+}
+
+function makeUniqueMenuLabel(base: string, existing: readonly string[]): string {
+	let candidate = base;
+	let suffix = 2;
+	while (existing.includes(candidate)) {
+		candidate = `${base} (${suffix++})`;
+	}
+	return candidate;
+}
+
+/**
+ * 将 `q1`, `q10`, `q1_other`, `q2` 等按自然题号重排，修正 Go JSON 对 Map 键按字典序输出导致的乱序；
+ * 非 `qN` 字段保持原有相对顺序不变。
+ */
+function sortElicitationEntries(
+	entries: Array<[string, AcpElicitationPropertySchema]>,
+): Array<[string, AcpElicitationPropertySchema]> {
+	const indexedQSlots: number[] = [];
+	const qEntries: Array<{
+		entry: [string, AcpElicitationPropertySchema];
+		num: number;
+		isOther: boolean;
+	}> = [];
+
+	entries.forEach((entry, idx) => {
+		const m = /^q(\d+)(_other)?$/.exec(entry[0]);
+		if (!m) return;
+		indexedQSlots.push(idx);
+		qEntries.push({
+			entry,
+			num: Number.parseInt(m[1], 10),
+			isOther: Boolean(m[2]),
+		});
+	});
+
+	if (qEntries.length <= 1) return entries;
+	qEntries.sort((a, b) => (a.num !== b.num ? a.num - b.num : Number(a.isOther) - Number(b.isOther)));
+
+	const sorted = [...entries];
+	for (let i = 0; i < indexedQSlots.length; i++) {
+		sorted[indexedQSlots[i]] = qEntries[i].entry;
+	}
+	return sorted;
+}
+
+function buildOtherPromptTitle(
+	message: string | undefined,
+	baseFieldTitle: string,
+	otherSchema: AcpElicitationPropertySchema,
+): string {
+	const desc = otherSchema.description?.trim();
+	const customTitle =
+		otherSchema.title && otherSchema.title.trim() !== "Other" ? otherSchema.title.trim() : "";
+	const detail = desc || customTitle || `${baseFieldTitle}（自定义回答）`;
+	return message ? `${message} — ${detail}` : detail;
+}
+
 /**
  * 模式 A 镜像工具状态中枢，同时承载：
  * 1. `tool_call` / `tool_call_update` 与 `Mirror.execute()` 的跨循环实时同步；
- * 2. 并发 `session/request_permission` 的 FIFO 互斥弹窗队列；
+ * 2. 并发 `session/request_permission` 与 `elicitation/create` 的 FIFO 互斥弹窗队列；
  * 3. `elicitation/create` 到 Pi 原生 `ctx.ui.select` / `ctx.ui.input` 的结构化表单映射。
  */
 export class AgyTurnMirrorBroker {
 	private readonly calls = new Map<string, TrackedMirrorCallState>();
 	private fallbackUiContext?: ExtensionContext;
-	private permissionMutex: Promise<void> = Promise.resolve();
+	private uiDialogMutex: Promise<void> = Promise.resolve();
 	private detachedCallListener?: (agySessionId: string, calls: DetachedMirrorCall[]) => void;
 
 	setFallbackUiContext(ctx: ExtensionContext | undefined): void {
@@ -677,11 +837,20 @@ export class AgyTurnMirrorBroker {
 		}
 	}
 
+	private enqueueUiDialog<T>(run: () => Promise<T>): Promise<T> {
+		const task = this.uiDialogMutex.then(run, run);
+		this.uiDialogMutex = task.then(
+			() => undefined,
+			() => undefined,
+		);
+		return task;
+	}
+
 	/** FIFO 串行化处理来自 AGY 主代理或并行 Subagent 的权限确认弹窗 */
 	handlePermissionRequest(
 		params: AcpRequestPermissionParams,
 	): Promise<AcpRequestPermissionResult> {
-		const run = async (): Promise<AcpRequestPermissionResult> => {
+		return this.enqueueUiDialog(async () => {
 			const callId = params.toolCall?.toolCallId;
 			const callState = callId ? this.calls.get(callId) : undefined;
 			const uiCtx = callState?.activeCtx ?? this.fallbackUiContext;
@@ -715,97 +884,372 @@ export class AgyTurnMirrorBroker {
 					optionId: chosen.optionId,
 				},
 			};
-		};
-
-		const task = this.permissionMutex.then(run, run);
-		this.permissionMutex = task.then(
-			() => undefined,
-			() => undefined,
-		);
-		return task;
+		});
 	}
 
 	/** 处理 ACP `elicitation/create` 结构化提问请求 */
-	async handleElicitationRequest(
+	handleElicitationRequest(
 		params: AcpElicitationCreateParams,
 	): Promise<AcpElicitationCreateResult> {
-		const uiCtx = this.fallbackUiContext;
-		if (!uiCtx || !uiCtx.hasUI) {
-			throw new Error("Interactive UI unavailable in current mode");
-		}
+		return this.enqueueUiDialog(async () => {
+			const activeCall = params.sessionId
+				? Array.from(this.calls.values()).find(
+						(c) =>
+							c.agySessionId === params.sessionId &&
+							!c.completed &&
+							(c.activeCtx !== undefined || c.activeSignal !== undefined),
+					)
+				: undefined;
+			const uiCtx = activeCall?.activeCtx ?? this.fallbackUiContext;
+			if (!uiCtx || !uiCtx.hasUI) {
+				throw new Error("Interactive UI unavailable in current mode");
+			}
 
-		const signal = uiCtx.signal;
-		if (params.mode === "url" && params.url) {
-			const confirmed = await uiCtx.ui.confirm(
-				params.message || "外部授权确认",
-				`请确认是否已完成访问：${params.url}`,
-				{ signal },
-			);
-			return { action: confirmed ? "accept" : "decline" };
-		}
-
-		const props = params.requestedSchema?.properties;
-		if (!props || Object.keys(props).length === 0) {
-			const answer = await uiCtx.ui.input(params.message || "请输入回复", undefined, { signal });
-			if (answer === undefined) {
+			const signal = activeCall?.activeSignal ?? uiCtx.signal;
+			if (signal?.aborted) {
 				return { action: "cancel" };
 			}
+
+			if (params.mode === "url" && params.url) {
+				const confirmed = await uiCtx.ui.confirm(
+					params.message || "外部授权确认",
+					`请确认是否已完成访问：${params.url}`,
+					{ signal },
+				);
+				return { action: confirmed ? "accept" : "decline" };
+			}
+
+			const props = params.requestedSchema?.properties;
+			if (!props || Object.keys(props).length === 0) {
+				const answer = await uiCtx.ui.input(params.message || "请输入回复", undefined, { signal });
+				if (answer === undefined) {
+					return { action: "cancel" };
+				}
+				return {
+					action: "accept",
+					content: { response: answer },
+				};
+			}
+
+			const requiredSet = new Set(params.requestedSchema?.required ?? []);
+			const orderedEntries = sortElicitationEntries(Object.entries(props));
+			const propsMap = new Map(orderedEntries);
+
+			// 识别成对出现的 `qN`（选项）+ `qN_other`（可选自由补充），避免选中固定选项后仍多余弹出 Other
+			const companionOtherByBase = new Map<string, CompanionOtherField>();
+			const consumedOtherKeys = new Set<string>();
+			for (const [key, schema] of orderedEntries) {
+				const match = /^(q\d+)_other$/.exec(key);
+				if (!match) continue;
+				const baseKey = match[1];
+				const baseSchema = propsMap.get(baseKey);
+				if (!baseSchema || !extractChoiceSchema(baseSchema)) continue;
+				if (schema.type !== undefined && schema.type !== "string") continue;
+				if (requiredSet.has(baseKey) || requiredSet.has(key)) continue;
+				companionOtherByBase.set(baseKey, { key, schema });
+				consumedOtherKeys.add(key);
+			}
+
+			const content: Record<string, unknown> = {};
+			for (const [key, propSchema] of orderedEntries) {
+				if (consumedOtherKeys.has(key)) continue;
+
+				const fieldTitle = propSchema.title || propSchema.description || key;
+				const promptTitle = params.message ? `${params.message} — ${fieldTitle}` : fieldTitle;
+				const choiceSchema = extractChoiceSchema(propSchema);
+				const companionOther = companionOtherByBase.get(key);
+
+				if (choiceSchema && !choiceSchema.multiple) {
+					const cancelled = await this.collectSingleChoiceAnswer({
+						uiCtx,
+						signal,
+						key,
+						promptTitle,
+						fieldTitle,
+						message: params.message,
+						options: choiceSchema.options,
+						companionOther,
+						content,
+					});
+					if (cancelled) return { action: "cancel" };
+					continue;
+				}
+
+				if (choiceSchema && choiceSchema.multiple) {
+					const cancelled = await this.collectMultiChoiceAnswer({
+						uiCtx,
+						signal,
+						key,
+						propSchema,
+						promptTitle,
+						fieldTitle,
+						message: params.message,
+						isRequired: requiredSet.has(key),
+						options: choiceSchema.options,
+						companionOther,
+						content,
+					});
+					if (cancelled) return { action: "cancel" };
+					continue;
+				}
+
+				if (propSchema.type === "boolean") {
+					const picked = await uiCtx.ui.select(promptTitle, ["是 (Yes)", "否 (No)"], { signal });
+					if (picked === undefined) {
+						return { action: "cancel" };
+					}
+					content[key] = picked.startsWith("是");
+					continue;
+				}
+
+				const placeholder =
+					propSchema.default !== undefined ? String(propSchema.default) : undefined;
+				const rawInput = await uiCtx.ui.input(promptTitle, placeholder, { signal });
+				if (rawInput === undefined) {
+					return { action: "cancel" };
+				}
+
+				if (propSchema.type === "array") {
+					const items = rawInput
+						.split(/[,，\n]/)
+						.map((item) => item.trim())
+						.filter((item) => item.length > 0);
+					if (items.length > 0 || requiredSet.has(key)) {
+						content[key] = items;
+					}
+				} else if (propSchema.type === "number" || propSchema.type === "integer") {
+					const trimmed = rawInput.trim();
+					if (trimmed.length === 0) {
+						if (
+							typeof propSchema.default === "number" &&
+							Number.isFinite(propSchema.default)
+						) {
+							content[key] = propSchema.default;
+						} else if (requiredSet.has(key)) {
+							content[key] = rawInput;
+						}
+					} else {
+						const num = Number(trimmed);
+						content[key] = Number.isFinite(num) ? num : rawInput;
+					}
+				} else {
+					content[key] = rawInput;
+				}
+			}
+
 			return {
 				action: "accept",
-				content: { response: answer },
+				content,
 			};
+		});
+	}
+
+	private async collectSingleChoiceAnswer(params: {
+		uiCtx: ExtensionContext;
+		signal: AbortSignal | undefined;
+		key: string;
+		promptTitle: string;
+		fieldTitle: string;
+		message: string | undefined;
+		options: readonly ElicitationChoiceOption[];
+		companionOther: CompanionOtherField | undefined;
+		content: Record<string, unknown>;
+	}): Promise<boolean> {
+		const {
+			uiCtx,
+			signal,
+			key,
+			promptTitle,
+			fieldTitle,
+			message,
+			options,
+			companionOther,
+			content,
+		} = params;
+		const displayLabels = buildDistinctChoiceLabels(options);
+		const otherMenuLabel = companionOther
+			? makeUniqueMenuLabel(ELICITATION_OTHER_CHOICE_LABEL, displayLabels)
+			: undefined;
+		const menuChoices = otherMenuLabel ? [...displayLabels, otherMenuLabel] : displayLabels;
+
+		const picked = await uiCtx.ui.select(promptTitle, menuChoices, { signal });
+		if (picked === undefined) {
+			return true;
 		}
 
-		const content: Record<string, unknown> = {};
-		for (const [key, propSchema] of Object.entries(props)) {
-			const fieldTitle = propSchema.title || propSchema.description || key;
-			const promptTitle = params.message ? `${params.message} — ${fieldTitle}` : fieldTitle;
+		if (otherMenuLabel && picked === otherMenuLabel && companionOther) {
+			const otherPrompt = buildOtherPromptTitle(message, fieldTitle, companionOther.schema);
+			const placeholder =
+				companionOther.schema.default !== undefined
+					? String(companionOther.schema.default)
+					: undefined;
+			const rawOther = await uiCtx.ui.input(otherPrompt, placeholder, { signal });
+			if (rawOther === undefined) {
+				return true;
+			}
+			if (rawOther.length > 0) {
+				content[companionOther.key] = rawOther;
+			}
+			return false;
+		}
 
-			if (Array.isArray(propSchema.enum) && propSchema.enum.length > 0) {
-				const displayChoices =
-					Array.isArray(propSchema.enumNames) &&
-					propSchema.enumNames.length === propSchema.enum.length
-						? propSchema.enumNames
-						: propSchema.enum;
-				const picked = await uiCtx.ui.select(promptTitle, displayChoices, { signal });
-				if (picked === undefined) {
-					return { action: "cancel" };
+		const choiceIdx = displayLabels.indexOf(picked);
+		if (choiceIdx >= 0) {
+			content[key] = options[choiceIdx].value;
+		} else {
+			content[key] = picked;
+		}
+		return false;
+	}
+
+	private async collectMultiChoiceAnswer(params: {
+		uiCtx: ExtensionContext;
+		signal: AbortSignal | undefined;
+		key: string;
+		propSchema: AcpElicitationPropertySchema;
+		promptTitle: string;
+		fieldTitle: string;
+		message: string | undefined;
+		isRequired: boolean;
+		options: readonly ElicitationChoiceOption[];
+		companionOther: CompanionOtherField | undefined;
+		content: Record<string, unknown>;
+	}): Promise<boolean> {
+		const {
+			uiCtx,
+			signal,
+			key,
+			propSchema,
+			promptTitle,
+			fieldTitle,
+			message,
+			isRequired,
+			options,
+			companionOther,
+			content,
+		} = params;
+		const distinctLabels = buildDistinctChoiceLabels(options);
+		const minItems =
+			typeof propSchema.minItems === "number" && propSchema.minItems > 0 ? propSchema.minItems : 0;
+		const maxItems =
+			typeof propSchema.maxItems === "number" && propSchema.maxItems > 0
+				? propSchema.maxItems
+				: Number.POSITIVE_INFINITY;
+
+		const selectedIndices = new Set<number>();
+		let otherText: string | undefined;
+
+		while (true) {
+			const menuEntries: Array<{
+				label: string;
+				kind: "confirm" | "toggle" | "other";
+				optionIndex?: number;
+			}> = [];
+			const usedLabels: string[] = [];
+			const pushEntry = (
+				baseLabel: string,
+				kind: "confirm" | "toggle" | "other",
+				optionIndex?: number,
+			) => {
+				const label = makeUniqueMenuLabel(baseLabel, usedLabels);
+				usedLabels.push(label);
+				menuEntries.push({ label, kind, optionIndex });
+			};
+
+			const hasOther = otherText !== undefined && otherText.length > 0;
+			const hasSelection = selectedIndices.size > 0 || hasOther;
+			const meetsMinItems = selectedIndices.size >= minItems || (minItems === 0 && hasOther);
+			const canConfirm = meetsMinItems && (!isRequired || hasSelection);
+
+			const buildConfirmLabel = () => {
+				const parts: string[] = [];
+				if (selectedIndices.size > 0) {
+					const pickedLabels = Array.from(selectedIndices)
+						.sort((a, b) => a - b)
+						.map((i) => distinctLabels[i]);
+					const preview =
+						pickedLabels.length <= 2
+							? pickedLabels.join(", ")
+							: `${pickedLabels.slice(0, 2).join(", ")} 等 ${pickedLabels.length} 项`;
+					parts.push(`已选 ${selectedIndices.size} 项: ${preview}`);
 				}
-				const choiceIdx = displayChoices.indexOf(picked);
-				content[key] = choiceIdx >= 0 ? propSchema.enum[choiceIdx] : picked;
-				continue;
+				if (hasOther) {
+					parts.push("已填写其他");
+				}
+				return parts.length > 0 ? `✓ 确认提交 (${parts.join("；")})` : "✓ 确认提交 (跳过)";
+			};
+
+			// 已有选择时将确认项置顶，方便用户一次回车即完成提交；未选前先展示候选避免误按直接空交
+			if (hasSelection && canConfirm) {
+				pushEntry(buildConfirmLabel(), "confirm");
 			}
 
-			if (propSchema.type === "boolean") {
-				const picked = await uiCtx.ui.select(promptTitle, ["是 (Yes)", "否 (No)"], { signal });
-				if (picked === undefined) {
-					return { action: "cancel" };
-				}
-				content[key] = picked.startsWith("是");
-				continue;
+			for (let i = 0; i < distinctLabels.length; i++) {
+				const prefix = selectedIndices.has(i) ? "[x] " : "[ ] ";
+				pushEntry(`${prefix}${distinctLabels[i]}`, "toggle", i);
 			}
 
-			const rawInput = await uiCtx.ui.input(
-				promptTitle,
-				propSchema.default !== undefined ? String(propSchema.default) : undefined,
+			if (companionOther) {
+				const otherLabel = hasOther
+					? `✎ 其他：${otherText}`
+					: ELICITATION_OTHER_CHOICE_LABEL;
+				pushEntry(otherLabel, "other");
+			}
+
+			if (!hasSelection && canConfirm) {
+				pushEntry(buildConfirmLabel(), "confirm");
+			}
+
+			const picked = await uiCtx.ui.select(
+				`${promptTitle} (多选)`,
+				menuEntries.map((e) => e.label),
 				{ signal },
 			);
-			if (rawInput === undefined) {
-				return { action: "cancel" };
+			if (picked === undefined) {
+				return true;
 			}
 
-			if (propSchema.type === "number" || propSchema.type === "integer") {
-				const num = Number(rawInput);
-				content[key] = Number.isFinite(num) ? num : rawInput;
-			} else {
-				content[key] = rawInput;
+			const chosen = menuEntries.find((e) => e.label === picked);
+			if (!chosen) continue;
+
+			if (chosen.kind === "toggle" && chosen.optionIndex !== undefined) {
+				if (selectedIndices.has(chosen.optionIndex)) {
+					selectedIndices.delete(chosen.optionIndex);
+				} else if (selectedIndices.size >= maxItems) {
+					uiCtx.ui.notify?.(`最多选择 ${maxItems} 项`, "warning");
+				} else {
+					selectedIndices.add(chosen.optionIndex);
+				}
+				continue;
+			}
+
+			if (chosen.kind === "other" && companionOther) {
+				const otherPrompt = buildOtherPromptTitle(message, fieldTitle, companionOther.schema);
+				const rawOther = await uiCtx.ui.input(otherPrompt, otherText, { signal });
+				if (rawOther === undefined) {
+					return true;
+				}
+				otherText = rawOther.length > 0 ? rawOther : undefined;
+				continue;
+			}
+
+			if (chosen.kind === "confirm") {
+				break;
 			}
 		}
 
-		return {
-			action: "accept",
-			content,
-		};
+		if (selectedIndices.size > 0) {
+			content[key] = Array.from(selectedIndices)
+				.sort((a, b) => a - b)
+				.map((idx) => options[idx].value);
+		} else if (!companionOther || isRequired) {
+			content[key] = [];
+		}
+
+		if (companionOther && otherText !== undefined && otherText.length > 0) {
+			content[companionOther.key] = otherText;
+		}
+		return false;
 	}
 
 	private buildToolResult(

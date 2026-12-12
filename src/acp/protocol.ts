@@ -412,12 +412,30 @@ export type AcpRequestPermissionResult =
 	  };
 
 /** ACP Elicitation 结构化提问请求与响应 */
+export interface AcpElicitationChoiceOption {
+	const?: string | number | boolean;
+	title?: string;
+}
+
+export interface AcpElicitationArrayItemsSchema {
+	type?: string;
+	enum?: Array<string | number | boolean>;
+	enumNames?: string[];
+	anyOf?: AcpElicitationChoiceOption[];
+	oneOf?: AcpElicitationChoiceOption[];
+}
+
 export interface AcpElicitationPropertySchema {
 	type?: string;
 	title?: string;
 	description?: string;
-	enum?: string[];
+	enum?: Array<string | number | boolean>;
 	enumNames?: string[];
+	oneOf?: AcpElicitationChoiceOption[];
+	anyOf?: AcpElicitationChoiceOption[];
+	items?: AcpElicitationArrayItemsSchema;
+	minItems?: number;
+	maxItems?: number;
 	default?: unknown;
 }
 

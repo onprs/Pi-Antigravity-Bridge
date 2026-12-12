@@ -1696,3 +1696,248 @@ describe("官方原生 Plugin 生态挂载、纯净模式上下文与零系统�
 		assert.equal(statusValue, undefined);
 	});
 });
+
+describe("ACP Elicitation 表单选择与 AskQuestion 映射", () => {
+	it("ask_question 原生工具即使标题含 search/read 关键词也保持归类为 agy_tool", () => {
+		const classified = classifyAgyToolCall({
+			name: "ask_question",
+			title: "Search preferences or read target config",
+			kind: "other",
+		});
+		assert.equal(classified.mirrorToolName, "agy_tool");
+	});
+
+	it("支持 oneOf 单选、items.anyOf 多选、伴生 qN_other 按需弹窗、独立 qN_other 自由输入及题号自然排序", async () => {
+		const broker = new AgyTurnMirrorBroker();
+		const prompts: Array<{ kind: "select" | "input"; title: string; options?: string[] }> = [];
+		const selectQueue: Array<string | undefined> = [
+			// q1 单选：选中第二项 PostgreSQL（不应弹出 q1_other）
+			"PostgreSQL",
+			// q2 多选：依次勾选 Auth、Cache，再选置顶确认项（不应弹出 q2_other）
+			"[ ] 鉴权模块",
+			"[ ] 缓存层",
+			"✓ 确认提交 (已选 2 项: 鉴权模块, 缓存层)",
+			// q10 单选（Go 字典序中曾排在 q2 前，验证自然排序后在 q3_other 之后）：选“其他”
+			"✎ 其他 (自定义输入)...",
+		];
+		const inputQueue: Array<string | undefined> = [
+			// q3_other（无 q3 伴生，本身就是纯自由提问）
+			"优先保证低延迟",
+			// q10_other（因 q10 选择了“其他”而按需弹出）
+			"使用 Redis Sentinel",
+		];
+
+		broker.setFallbackUiContext({
+			hasUI: true,
+			ui: {
+				async select(title: string, options: string[]) {
+					prompts.push({ kind: "select", title, options: [...options] });
+					return selectQueue.shift();
+				},
+				async input(title: string) {
+					prompts.push({ kind: "input", title });
+					return inputQueue.shift();
+				},
+			},
+		} as unknown as ExtensionContext);
+
+		// 刻意按 Go encoding/json 的字典序（q1, q10, q10_other, q1_other, q2, q2_other, q3_other）传入
+		const res = await broker.handleElicitationRequest({
+			sessionId: "sess-elicit-1",
+			mode: "form",
+			message: "The agent has 4 questions.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: {
+						type: "string",
+						title: "选择主数据库",
+						oneOf: [
+							{ const: "sqlite", title: "SQLite" },
+							{ const: "pg", title: "PostgreSQL" },
+						],
+					},
+					q10: {
+						type: "string",
+						title: "第十题缓存方案",
+						oneOf: [{ const: "memcached", title: "Memcached" }],
+					},
+					q10_other: {
+						type: "string",
+						title: "Other",
+						description: "Optional free-form answer to: 第十题缓存方案",
+					},
+					q1_other: {
+						type: "string",
+						title: "Other",
+						description: "Optional free-form answer to: 选择主数据库",
+					},
+					q2: {
+						type: "array",
+						title: "启用的功能模块",
+						items: {
+							anyOf: [
+								{ const: "auth", title: "鉴权模块" },
+								{ const: "cache", title: "缓存层" },
+								{ const: "metrics", title: "指标上报" },
+							],
+						},
+					},
+					q2_other: {
+						type: "string",
+						title: "Other",
+						description: "Optional free-form answer to: 启用的功能模块",
+					},
+					q3_other: {
+						type: "string",
+						title: "补充约束条件",
+					},
+				},
+			},
+		});
+
+		assert.equal(res.action, "accept");
+		assert.deepEqual(res.content, {
+			q1: "pg",
+			q2: ["auth", "cache"],
+			q3_other: "优先保证低延迟",
+			q10_other: "使用 Redis Sentinel",
+		});
+
+		assert.deepEqual(
+			prompts.map((p) => `${p.kind}:${p.title}`),
+			[
+				"select:The agent has 4 questions. — 选择主数据库",
+				"select:The agent has 4 questions. — 启用的功能模块 (多选)",
+				"select:The agent has 4 questions. — 启用的功能模块 (多选)",
+				"select:The agent has 4 questions. — 启用的功能模块 (多选)",
+				"input:The agent has 4 questions. — 补充约束条件",
+				"select:The agent has 4 questions. — 第十题缓存方案",
+				"input:The agent has 4 questions. — Optional free-form answer to: 第十题缓存方案",
+			],
+		);
+		assert.deepEqual(prompts[0].options, ["SQLite", "PostgreSQL", "✎ 其他 (自定义输入)..."]);
+		assert.deepEqual(prompts[1].options, [
+			"[ ] 鉴权模块",
+			"[ ] 缓存层",
+			"[ ] 指标上报",
+			"✎ 其他 (自定义输入)...",
+			"✓ 确认提交 (跳过)",
+		]);
+		assert.deepEqual(prompts[2].options, [
+			"✓ 确认提交 (已选 1 项: 鉴权模块)",
+			"[x] 鉴权模块",
+			"[ ] 缓存层",
+			"[ ] 指标上报",
+			"✎ 其他 (自定义输入)...",
+		]);
+	});
+
+	it("支持标准 enum/enumNames、anyOf、items.enum、重名消歧及多选内填写 Other，且 Esc 取消返回 cancel", async () => {
+		const broker = new AgyTurnMirrorBroker();
+		const selectResponses: Array<string | undefined> = [
+			"生产环境", // env (enum + enumNames，不应额外混入 Other)
+			"默认 (v1)", // variant (重名 title 自动消歧)
+			"✎ 其他 (自定义输入)...", // q1 multi-select 选择自定义输入
+			"✓ 确认提交 (已填写其他)", // 填写后直接按一次回车确认
+			"是 (Yes)", // confirmBool
+		];
+		const inputResponses: Array<string | undefined> = [
+			"仅限内网部署", // q1_other
+			"42", // retries (number)
+			"alpha, beta", // tags (自由输入数组)
+		];
+		let envMenuOptions: string[] = [];
+
+		broker.setFallbackUiContext({
+			hasUI: true,
+			ui: {
+				async select(title: string, options: string[]) {
+					if (title.includes("目标环境")) envMenuOptions = [...options];
+					return selectResponses.shift();
+				},
+				async input() {
+					return inputResponses.shift();
+				},
+			},
+		} as unknown as ExtensionContext);
+
+		const ok = await broker.handleElicitationRequest({
+			mode: "form",
+			message: "配置确认",
+			requestedSchema: {
+				type: "object",
+				required: ["env"],
+				properties: {
+					env: {
+						type: "string",
+						title: "目标环境",
+						enum: ["staging", "prod"],
+						enumNames: ["预发环境", "生产环境"],
+					},
+					variant: {
+						type: "string",
+						title: "版本",
+						anyOf: [
+							{ const: "v1", title: "默认" },
+							{ const: "v2", title: "默认" },
+						],
+					},
+					q1: {
+						type: "array",
+						title: "发布策略",
+						items: { type: "string", enum: ["canary", "blue_green"] },
+					},
+					q1_other: {
+						type: "string",
+						title: "Other",
+						description: "自定义策略",
+					},
+					confirmBool: { type: "boolean", title: "启用告警" },
+					retries: { type: "integer", title: "重试次数" },
+					tags: { type: "array", title: "标签" },
+				},
+			},
+		});
+
+		assert.deepEqual(envMenuOptions, ["预发环境", "生产环境"]);
+		assert.equal(ok.action, "accept");
+		assert.deepEqual(ok.content, {
+			env: "prod",
+			variant: "v1",
+			q1_other: "仅限内网部署",
+			confirmBool: true,
+			retries: 42,
+			tags: ["alpha", "beta"],
+		});
+
+		// 用户在弹窗中按 Esc（返回 undefined）应取消整次提问
+		broker.setFallbackUiContext({
+			hasUI: true,
+			ui: {
+				async select() {
+					return undefined;
+				},
+				async input() {
+					return undefined;
+				},
+			},
+		} as unknown as ExtensionContext);
+		const cancelled = await broker.handleElicitationRequest({
+			mode: "form",
+			message: "The agent has a question.",
+			requestedSchema: {
+				type: "object",
+				properties: {
+					q1: {
+						type: "string",
+						title: "是否继续？",
+						oneOf: [{ const: "yes", title: "继续" }],
+					},
+					q1_other: { type: "string", title: "Other" },
+				},
+			},
+		});
+		assert.deepEqual(cancelled, { action: "cancel" });
+	});
+});

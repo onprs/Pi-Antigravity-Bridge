@@ -6075,3 +6075,288 @@ rl.on("line", (line) => {
 		}
 	});
 });
+
+function writeElicitationAskQuestionMockAgy(dir: string): string {
+	const scriptPath = path.join(dir, "mock-agy-elicit.mjs");
+	const scriptSource = `#!/usr/bin/env node
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as readline from "node:readline";
+
+const sessions = new Map();
+const pendingServerReqs = new Map();
+let nextServerReqId = 1;
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+function sendServerRequest(method, params) {
+  const id = "srv_" + nextServerReqId++;
+  return new Promise((resolve, reject) => {
+    pendingServerReqs.set(id, { resolve, reject });
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    const waiter = pendingServerReqs.get(msg.id);
+    if (waiter) {
+      pendingServerReqs.delete(msg.id);
+      if (msg.error) waiter.reject(new Error(msg.error.message || "RPC error"));
+      else waiter.resolve(msg.result);
+    }
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } },
+        agentInfo: { name: "mock-agy", version: "1.5.13" }
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    const sessionId = "agy-elicit-" + (sessions.size + 1);
+    sessions.set(sessionId, { id: sessionId });
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId,
+        configOptions: [
+          { id: "model", name: "Model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] }
+        ]
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [] } });
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const sessionId = msg.params.sessionId;
+    const text = (msg.params.prompt || []).map((b) => b.text || "").join("");
+    const toolCallId = "tc_ask_" + Date.now();
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId,
+          name: "ask_question",
+          title: "Search user preference",
+          kind: "other",
+          status: "in_progress"
+        }
+      }
+    });
+
+    const elicitResult = await sendServerRequest("elicitation/create", {
+      sessionId,
+      mode: "form",
+      message: "The agent has 3 questions.",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: {
+            type: "string",
+            title: "选择数据库",
+            oneOf: [
+              { const: "sqlite", title: "SQLite" },
+              { const: "pg", title: "PostgreSQL" }
+            ]
+          },
+          q1_other: {
+            type: "string",
+            title: "Other",
+            description: "Optional free-form answer to: 选择数据库"
+          },
+          q2: {
+            type: "array",
+            title: "启用的能力",
+            items: {
+              anyOf: [
+                { const: "cache", title: "缓存" },
+                { const: "metrics", title: "指标" }
+              ]
+            }
+          },
+          q2_other: {
+            type: "string",
+            title: "Other",
+            description: "Optional free-form answer to: 启用的能力"
+          },
+          q3_other: {
+            type: "string",
+            title: "补充说明"
+          }
+        }
+      }
+    });
+
+    // 模拟 agy questionAnswersFromElicitation 的校验逻辑
+    const content = elicitResult?.content || {};
+    const validQ1 = elicitResult?.action === "accept" && (content.q1 === "sqlite" || content.q1 === "pg") ? content.q1 : "";
+    const validQ1Other = elicitResult?.action === "accept" && typeof content.q1_other === "string" ? content.q1_other : "";
+    const validQ2 = elicitResult?.action === "accept" && Array.isArray(content.q2)
+      ? content.q2.filter((v) => v === "cache" || v === "metrics")
+      : [];
+    const validQ3Other = elicitResult?.action === "accept" && typeof content.q3_other === "string" ? content.q3_other : "";
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "completed",
+          content: [{ type: "content", content: { type: "text", text: JSON.stringify({ action: elicitResult?.action, q1: validQ1, q1Other: validQ1Other, q2: validQ2, q3Other: validQ3Other }) } }]
+        }
+      }
+    });
+
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "ASK_RESULT:" + JSON.stringify({ prompt: text, action: elicitResult?.action, q1: validQ1, q1Other: validQ1Other, q2: validQ2, q3Other: validQ3Other })
+          }
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+
+  if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`;
+	fs.writeFileSync(scriptPath, scriptSource, { mode: 0o755 });
+	if (process.platform === "win32") {
+		const cmdWrapper = path.join(dir, "mock-agy-elicit.cmd");
+		fs.writeFileSync(cmdWrapper, `@node "${scriptPath}" %*\r\n`);
+		return cmdWrapper;
+	}
+	return scriptPath;
+}
+
+describe("hybrid 模式下 AGY ask_question Elicitation 端到端闭环", () => {
+	it("完整接收 oneOf 单选、items.anyOf 多选与独立自由输入，不因多余 Other 弹窗导致回答丢失", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-elicit-e2e-"));
+		const binPath = writeElicitationAskQuestionMockAgy(tmpRoot);
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "hybrid",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const pm = new AcpProcessManager();
+		const broker = new AgyTurnMirrorBroker();
+		const coord = new TurnCoordinator(createStubPiApi(), pm, broker, cfg);
+		const mirrorTools = createAgyMirrorToolDefinitions(broker);
+
+		const selectQueue = [
+			"PostgreSQL",
+			"[ ] 缓存",
+			"[ ] 指标",
+			"✓ 确认提交 (已选 2 项: 缓存, 指标)",
+		];
+		const inputQueue = ["无额外约束"];
+		const uiCtx = {
+			hasUI: true,
+			cwd: tmpRoot,
+			isProjectTrusted: () => false,
+			sessionManager: { getSessionId: () => "pi-sess-hybrid-elicit" },
+			ui: {
+				async select() {
+					return selectQueue.shift();
+				},
+				async input() {
+					return inputQueue.shift();
+				},
+				setStatus() {},
+			},
+		} as unknown as ExtensionContext;
+		coord.setActiveContext(uiCtx);
+
+		try {
+			const u1: UserMessage = { role: "user", content: "ASK_ALL", timestamp: 1 };
+			const step1 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u1] }), {
+					sessionId: "pi-sess-hybrid-elicit",
+				})
+				.result();
+			assert.equal(step1.stopReason, "toolUse");
+			const askCall = step1.content.find((c): c is ToolCall => c.type === "toolCall")!;
+			assert.equal(askCall.name, "agy_tool");
+
+			const agyTool = mirrorTools.find((t) => t.name === "agy_tool")!;
+			const toolRes = await agyTool.execute(
+				askCall.id,
+				askCall.arguments,
+				undefined,
+				undefined,
+				uiCtx as never,
+			);
+
+			const step2 = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						messages: [
+							u1,
+							step1,
+							{
+								role: "toolResult",
+								toolCallId: askCall.id,
+								toolName: "agy_tool",
+								content: toolRes.content,
+								isError: false,
+								timestamp: 2,
+							},
+						],
+					}),
+					{ sessionId: "pi-sess-hybrid-elicit" },
+				)
+				.result();
+
+			assert.equal(step2.stopReason, "stop");
+			const text = step2.content.find((c) => c.type === "text")?.text ?? "";
+			const parsed = JSON.parse(text.replace(/^ASK_RESULT:/, ""));
+			assert.equal(parsed.action, "accept");
+			assert.equal(parsed.q1, "pg");
+			assert.deepEqual(parsed.q2, ["cache", "metrics"]);
+			assert.equal(parsed.q3Other, "无额外约束");
+			assert.equal(selectQueue.length, 0);
+			assert.equal(inputQueue.length, 0);
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+});
