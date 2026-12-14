@@ -8,6 +8,7 @@ import {
 	normalizeContext,
 	type AssistantMessage,
 	type AssistantMessageEvent,
+	type ToolCall,
 	type ToolResultMessage,
 	type UserMessage,
 } from "@earendil-works/pi-ai";
@@ -802,6 +803,7 @@ describe("会话摘要、历史重放与 SQLite 只读快照分叉", () => {
 			const replayedText = preloads ? joinCheckpoints(plan.preloadedTurns) : finalText;
 			assert.ok(replayedText.includes(output), "工具结果应完整保留");
 			assert.ok(replayedText.includes(JSON.stringify(args)), "工具调用参数应完整保留");
+			assert.doesNotMatch(replayedText, /<\/?(?:tool_call|tool_result)\b/, "历史重放不得包含 XML 工具调用/结果标签");
 			assert.match(replayedText, /<thinking>\n先核对原文再修改\n<\/thinking>/);
 			assert.doesNotMatch(replayedText, /PRIVATE_SIGNATURE|REDACTED_VALUE/);
 			assert.match(finalText, /核对本次修改的结果$/);
@@ -815,7 +817,7 @@ describe("会话摘要、历史重放与 SQLite 只读快照分叉", () => {
 				assert.equal(limited.omittedMessageCount, 2);
 				const limitedReplay = joinCheckpoints(limited.preloadedTurns);
 				assert.match(limitedReplay, /2 earlier historical messages were omitted/);
-				const keptResult = /<tool_result[\s\S]*<\/tool_result>/.exec(limitedReplay)?.[0];
+				const keptResult = /\[Historical tool output:[\s\S]*\[End historical tool output\]/.exec(limitedReplay)?.[0];
 				assert.ok(keptResult);
 				assert.match(keptResult, /history entry truncated to stay within model context budget/);
 				assert.ok(Buffer.byteLength(keptResult, "utf8") < maxTotalHistoryBytes);
@@ -1065,7 +1067,7 @@ describe("会话摘要、历史重放与 SQLite 只读快照分叉", () => {
 			"大量图片场景下短文本必须完整保留不被裁切",
 		);
 
-		// SQLite 多步预注入中保留的近期历史工具图片应包裹 <tool_result> 标签以保留工具归属
+		// SQLite 多步预注入中保留的近期历史工具图片应附带非 XML 历史工具来源标签以保留工具归属
 		const dummyAssistant: AssistantMessage = {
 			role: "assistant",
 			api: "antigravity-acp",
@@ -1118,9 +1120,237 @@ describe("会话摘要、历史重放与 SQLite 只读快照分叉", () => {
 		const prevBlock = preloadWithHistoryImage.finalPromptBlocks[imgIdx - 1];
 		assert.ok(
 			prevBlock.type === "text" &&
-				prevBlock.text.includes('<tool_result id="agy_mcp_snap_1" tool="read" status="ok">'),
-			"历史保留的工具图片前应附带 <tool_result> 来源标签",
+				prevBlock.text.includes('[Historical tool image: tool="read", id="agy_mcp_snap_1", status="ok"]'),
+			"历史保留的工具图片前应附带非 XML 的历史工具来源标签",
 		);
+		assert.ok(
+			prevBlock.type === "text" && !prevBlock.text.includes("<tool_result"),
+			"历史保留的工具图片标签不得使用 XML <tool_result>",
+		);
+	});
+
+	it("轮次中途压缩后重放（末尾为 toolResult 或 assistant）：不生成 XML 工具标签、不重复末条工具结果且不误报 MCP 超时", () => {
+		const mkAssistant = (calls: Array<{ id: string; name: string; arguments: ToolCall["arguments"] }>, ts: number, text = ""): AssistantMessage => ({
+			role: "assistant",
+			api: "antigravity-acp",
+			provider: "antigravity",
+			model: "gemini-4-neon",
+			content: [
+				...(text ? [{ type: "text" as const, text }] : []),
+				...calls.map((c) => ({ type: "toolCall" as const, ...c })),
+			],
+			usage: convertAcpUsageToPiUsage(),
+			stopReason: "toolUse",
+			timestamp: ts,
+		});
+
+		// 1. 单步场景：末尾并发双 toolResult（含 1 条文本 + 1 条纯图结果），不应重复进 historySlice，且全部保留在 finalPromptBlocks
+		const singleStepMidTurn: Array<UserMessage | AssistantMessage | ToolResultMessage> = [
+			{ role: "user", content: "The conversation history before this point was compacted into the following summary:\n<summary>UI redesign</summary>", timestamp: 1 },
+			mkAssistant([{ id: "call_hist_1", name: "agy_read", arguments: { path: "a.svg", lines: [1, 200] } }], 2, "先读旧稿"),
+			{ role: "toolResult", toolCallId: "call_hist_1", toolName: "agy_read", content: [{ type: "text", text: "HIST_SVG_CONTENT_1" }], isError: false, timestamp: 3 },
+			mkAssistant([
+				{ id: "call_tail_1", name: "agy_edit", arguments: { path: "05-replay-page.svg" } },
+				{ id: "call_tail_2", name: "agy_read", arguments: { path: "preview.png" } },
+			], 4, "已重写新版布局"),
+			{ role: "toolResult", toolCallId: "call_tail_1", toolName: "agy_edit", content: [{ type: "text", text: "TAIL_EDIT_OK_UNIQUE" }], isError: false, timestamp: 5 },
+			{ role: "toolResult", toolCallId: "call_tail_2", toolName: "agy_read", content: [{ type: "image", data: "IMG_TAIL_B64", mimeType: "image/png" }], isError: false, timestamp: 6 },
+		];
+
+		const singlePlan = buildFreshReplayPlan({ visibleMessages: singleStepMidTurn });
+		assert.equal(singlePlan.preloadedTurns.length, 0);
+		const singleTexts = singlePlan.finalPromptBlocks
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text);
+		const singleJoined = singleTexts.join("\n");
+		assert.doesNotMatch(singleJoined, /<\/?(?:tool_call|tool_result)\b/, "单步重放不得出现 <tool_call> 或 <tool_result> XML 标签");
+		assert.doesNotMatch(singleJoined, /after the MCP hold timeout/i, "单步重放不得误报 MCP hold timeout");
+		assert.equal(
+			singleJoined.split("TAIL_EDIT_OK_UNIQUE").length - 1,
+			1,
+			"末尾 toolResult 只能出现一次，不得在历史检查点与末尾续接块中重复",
+		);
+		assert.ok(singleJoined.includes('tool="agy_read", id="call_hist_1"'), "历史工具调用应以非 XML 格式保留");
+		assert.ok(singleJoined.includes('tool="agy_edit", id="call_tail_1", status="ok"'), "末尾第 1 条工具结果应保留");
+		assert.ok(singleJoined.includes('[Historical tool image: tool="agy_read", id="call_tail_2", status="ok"]'), "末尾纯图工具结果应保留非 XML 来源标签");
+		assert.ok(singlePlan.finalPromptBlocks.some((b) => b.type === "image" && b.data === "IMG_TAIL_B64"), "末尾工具结果中的图片应直传");
+		assert.match(singleJoined, /native structured tool-calling interface/i, "应显式约束走原生结构化工具调用");
+
+		// 同步核对单步直出辅助函数 buildFreshReplayPromptBlocks 具备相同保障
+		const directBlocks = buildFreshReplayPromptBlocks(singleStepMidTurn);
+		const directJoined = directBlocks
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+		assert.doesNotMatch(directJoined, /<\/?(?:tool_call|tool_result)\b/);
+		assert.doesNotMatch(directJoined, /after the MCP hold timeout/i);
+		assert.equal(directJoined.split("TAIL_EDIT_OK_UNIQUE").length - 1, 1);
+
+		// 2. 多步 SQLite 预注入场景（精确复现压缩保留数十轮工具历史且停在 toolResult）：
+		const multiStepMidTurn: Array<UserMessage | AssistantMessage | ToolResultMessage> = [
+			{ role: "user", content: "Compaction summary: redesign replay page", timestamp: 1 },
+		];
+		for (let i = 0; i < 36; i++) {
+			multiStepMidTurn.push(
+				mkAssistant([{ id: `call_hist_${i}`, name: "agy_read", arguments: { path: `file_${i}.svg`, range: [1, 400] } }], i * 2 + 2),
+				{
+					role: "toolResult",
+					toolCallId: `call_hist_${i}`,
+					toolName: "agy_read",
+					content: [{ type: "text", text: `HIST_BODY_${i}: ${"svg layout content 1234567890 ".repeat(110)}` }],
+					isError: false,
+					timestamp: i * 2 + 3,
+				},
+			);
+		}
+		multiStepMidTurn.push(
+			mkAssistant([{ id: "call_final_edit", name: "agy_edit", arguments: { path: "05-replay-page.svg" } }], 200, "准备写入重放页"),
+			{
+				role: "toolResult",
+				toolCallId: "call_final_edit",
+				toolName: "agy_edit",
+				content: [{ type: "text", text: "FINAL_TAIL_TOOL_RESULT_MARKER_42" }],
+				isError: false,
+				timestamp: 201,
+			},
+		);
+
+		const multiPlan = buildFreshReplayPlan({
+			visibleMessages: multiStepMidTurn,
+			maxContextWindowTokens: 1_000_000,
+		});
+		assert.ok(multiPlan.preloadedTurns.length >= 2, `应触发多步 SQLite 预注入，实际=${multiPlan.preloadedTurns.length}`);
+		const allPreloadedUserText = multiPlan.preloadedTurns.map((t) => t.userText).join("\n");
+		const allPreloadedAckText = multiPlan.preloadedTurns.map((t) => t.assistantAckText).join("\n");
+		const multiFinalText = multiPlan.finalPromptBlocks
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+		const multiFallbackText = multiPlan.singleStepFallbackBlocks
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+
+		for (const [label, txt] of [
+			["preloadedTurns", allPreloadedUserText],
+			["finalPromptBlocks", multiFinalText],
+			["singleStepFallbackBlocks", multiFallbackText],
+		] as const) {
+			assert.doesNotMatch(txt, /<\/?(?:tool_call|tool_result)\b/, `${label} 不得包含 XML 工具调用/结果标签`);
+			assert.doesNotMatch(txt, /after the MCP hold timeout/i, `${label} 不得误报 MCP hold timeout`);
+		}
+		assert.ok(
+			!allPreloadedUserText.includes("FINAL_TAIL_TOOL_RESULT_MARKER_42"),
+			"末尾 toolResult 不得被重复预注入进 preloadedTurns",
+		);
+		assert.equal(
+			multiFinalText.split("FINAL_TAIL_TOOL_RESULT_MARKER_42").length - 1,
+			1,
+			"末尾 toolResult 应在 finalPromptBlocks 中精确出现 1 次",
+		);
+		assert.match(allPreloadedUserText, /read-only transcript of prior history/i, "预注入首片应显式声明只读历史记录");
+		assert.match(allPreloadedAckText, /native structured tool calls/i, "预注入末轮确认应声明原生工具调用");
+		assert.match(multiFinalText, /native structured tool-calling interface/i, "末尾续接提示应声明原生工具调用");
+
+		// 3. 末尾为 assistant 消息时：不重复 assistant，且通过续接提示推进
+		const trailingAssistantPlan = buildFreshReplayPlan({
+			visibleMessages: [
+				{ role: "user", content: "先分析问题", timestamp: 1 },
+				{
+					role: "assistant",
+					api: "antigravity-acp",
+					provider: "antigravity",
+					model: "gemini-4-neon",
+					content: [{ type: "text", text: "ASSISTANT_TAIL_ONCE_ONLY" }],
+					usage: convertAcpUsageToPiUsage(),
+					stopReason: "stop",
+					timestamp: 2,
+				},
+			],
+		});
+		const trailingAssistantJoined = trailingAssistantPlan.finalPromptBlocks
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+		assert.equal(trailingAssistantJoined.split("ASSISTANT_TAIL_ONCE_ONLY").length - 1, 1);
+		assert.match(trailingAssistantJoined, /Please continue\./);
+		assert.match(trailingAssistantJoined, /native structured tool-calling interface/i);
+
+		// 4. toolResult 后紧跟 steering user：toolResult 应留在历史区段，steering user 独享 activeTail
+		const steeringPlan = buildFreshReplayPlan({
+			visibleMessages: [
+				{ role: "user", content: "初始问题", timestamp: 1 },
+				mkAssistant([{ id: "call_st_1", name: "agy_read", arguments: { path: "s.ts" } }], 2),
+				{ role: "toolResult", toolCallId: "call_st_1", toolName: "agy_read", content: [{ type: "text", text: "STEERING_TOOL_OUT" }], isError: false, timestamp: 3 },
+				{ role: "user", content: "STEERING_USER_OVERRIDE", timestamp: 4 },
+			],
+		});
+		const steeringJoined = steeringPlan.finalPromptBlocks
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+		assert.doesNotMatch(steeringJoined, /<\/?(?:tool_call|tool_result)\b/);
+		assert.equal(steeringJoined.split("STEERING_TOOL_OUT").length - 1, 1);
+		assert.ok(steeringJoined.trimEnd().endsWith("STEERING_USER_OVERRIDE"));
+
+		// 5. 带 priorSummary 且末尾停在 toolResult：摘要进检查点、末尾 toolResult 仅出现一次且不误报 MCP 超时
+		const priorSummaryTailPlan = buildFreshReplayPlan({
+			visibleMessages: [
+				mkAssistant([{ id: "call_ps_1", name: "agy_edit", arguments: { path: "p.ts" } }], 10),
+				{ role: "toolResult", toolCallId: "call_ps_1", toolName: "agy_edit", content: [{ type: "text", text: "PRIOR_SUMMARY_TAIL_OK" }], isError: false, timestamp: 11 },
+			],
+			priorSummary: { text: "PRIOR_COMPACT_SUMMARY_BODY", coveredMessageCount: 12 },
+		});
+		const priorSummaryJoined = priorSummaryTailPlan.finalPromptBlocks
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+		assert.ok(priorSummaryJoined.includes("PRIOR_COMPACT_SUMMARY_BODY"));
+		assert.equal(priorSummaryJoined.split("PRIOR_SUMMARY_TAIL_OK").length - 1, 1);
+		assert.doesNotMatch(priorSummaryJoined, /<\/?(?:tool_call|tool_result)\b|after the MCP hold timeout/i);
+
+		// 6. 空序列与纯 toolResult 序列（含空内容与错误态）
+		const emptyPlan = buildFreshReplayPlan({ visibleMessages: [] });
+		assert.equal(emptyPlan.preloadedTurns.length, 0);
+		assert.equal(emptyPlan.finalPromptBlocks[0]?.type, "text");
+		assert.equal(buildFreshReplayPromptBlocks([])[0]?.type, "text");
+
+		const pureToolResults: ToolResultMessage[] = [
+			{ role: "toolResult", toolCallId: "call_empty_ok", toolName: "agy_tool", content: [], isError: false, timestamp: 20 },
+			{ role: "toolResult", toolCallId: "call_err_1", toolName: "agy_bash", content: [{ type: "text", text: "exit code 1" }], isError: true, timestamp: 21 },
+		];
+		const pureTrPlan = buildFreshReplayPlan({ visibleMessages: pureToolResults });
+		const pureTrJoined = pureTrPlan.finalPromptBlocks
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+		assert.ok(pureTrJoined.includes('tool="agy_tool", id="call_empty_ok", status="ok"'));
+		assert.ok(pureTrJoined.includes('tool="agy_bash", id="call_err_1", status="error"'));
+		assert.doesNotMatch(pureTrJoined, /<\/?(?:tool_call|tool_result)\b|after the MCP hold timeout/i);
+
+		// 7. 末尾超大 150KB toolResult：buildFreshReplayPlan 自动走多步预注入且单步降级与 buildFreshReplayPromptBlocks 均严守 110KB / 42k 安全上限
+		const hugeTailText = `HUGE_HEAD\n${"超长工具输出行 0123456789 alpha beta\n".repeat(4_200)}HUGE_TAIL`;
+		const hugeTailMsgs: Array<UserMessage | AssistantMessage | ToolResultMessage> = [
+			{ role: "user", content: "执行大输出命令", timestamp: 1 },
+			mkAssistant([{ id: "call_huge_1", name: "agy_bash", arguments: { command: "cat big.log" } }], 2),
+			{ role: "toolResult", toolCallId: "call_huge_1", toolName: "agy_bash", content: [{ type: "text", text: hugeTailText }], isError: false, timestamp: 3 },
+		];
+		const hugeTailPlan = buildFreshReplayPlan({ visibleMessages: hugeTailMsgs, maxContextWindowTokens: 1_000_000 });
+		assert.ok(hugeTailPlan.preloadedTurns.length >= 2, "超大末尾 toolResult 应触发多步分片预注入");
+		assert.equal(exceedsSafeSingleStepBudget(hugeTailPlan.finalPromptBlocks), false);
+		assert.equal(exceedsSafeSingleStepBudget(hugeTailPlan.singleStepFallbackBlocks), false);
+		const hugeDirectBlocks = buildFreshReplayPromptBlocks(hugeTailMsgs);
+		const hugeDirectMeasured = measurePromptBlocksSize(hugeDirectBlocks);
+		assert.ok(
+			hugeDirectMeasured.bytes <= SAFE_SINGLE_STEP_MAX_BYTES && hugeDirectMeasured.tokens <= SAFE_SINGLE_STEP_MAX_TOKENS,
+			`buildFreshReplayPromptBlocks 对 150KB 末尾 toolResult 必须守住单步安全上限，实际 bytes=${hugeDirectMeasured.bytes}, tokens=${hugeDirectMeasured.tokens}`,
+		);
+		const hugeDirectJoined = hugeDirectBlocks
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text)
+			.join("\n");
+		assert.ok(hugeDirectJoined.includes("HUGE_HEAD") && hugeDirectJoined.includes("HUGE_TAIL"));
+		assert.doesNotMatch(hugeDirectJoined, /<\/?(?:tool_call|tool_result)\b|after the MCP hold timeout/i);
 	});
 
 	it("parseGenMetadataUpstreamRequest 与只读 SQLite 读取精确还原上游全量请求分类、图片哈希与工具声明并排除末尾本轮输出", async () => {
@@ -1269,6 +1499,80 @@ describe("会话摘要、历史重放与 SQLite 只读快照分叉", () => {
 		} finally {
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
+
+		// 验证非 XML 新历史重放格式（[Historical tool call / output / image]）在 gen_metadata 解析下同样精确归类并守恒
+		// 同步覆盖：正文行内包含 `[End historical tool output]` 字面量不提前截断、空 id="" 仍计入 tool_call_bytes、未闭合多 `]` 不触发回溯放大
+		const inlineMarkerBody = [
+			'line 1: return `[Historical tool output: tool="${t}"]\\n${body}\\n[End historical tool output]`;',
+			"line 2: TAIL_PAYLOAD_AFTER_INLINE_MARKER_" + "x".repeat(800),
+		].join("\n");
+		const replayMsg = Buffer.concat([
+			pbVarint(2, 1),
+			pbBytes(
+				3,
+				[
+					"<USER_REQUEST>",
+					'<conversation-checkpoint part="1/1">',
+					'<assistant model="gemini-4-neon">',
+					"先读文件",
+					'[Historical tool call: tool="agy_read", id="call_h1", args={"path":"a.svg","lines":[1,200]}]',
+					'[Historical tool call: tool="agy_tool", id="", args={"emptyId":true}]',
+					"</assistant>",
+					'[Historical tool output: tool="agy_read", id="call_h1", status="ok"]',
+					inlineMarkerBody,
+					"[End historical tool output]",
+					"</conversation-checkpoint>",
+					'[Historical tool image: tool="read", id="call_img_1", status="ok"]',
+					"</USER_REQUEST>",
+				].join("\n"),
+			),
+			pbBytes(19, Buffer.concat([pbBytes(1, "image/webp"), pbBytes(2, fakeWebp)])),
+		]);
+		const replayGenData = pbBytes(1, Buffer.concat([pbBytes(1, "<identity>sys</identity>"), pbBytes(2, replayMsg)]));
+		const replaySnap = parseGenMetadataUpstreamRequest(replayGenData, 6);
+		assert.ok(replaySnap, "非 XML 历史重放格式的 gen_metadata 应成功解析");
+		assert.ok(replaySnap.tool_call_bytes > 0, "应将 [Historical tool call: ...] 归入 tool_call_bytes");
+		assert.ok(replaySnap.tool_result_bytes > 0, "应将 [Historical tool output / image] 归入 tool_result_bytes");
+		assert.ok(replaySnap.assistant_text_bytes > 0, "应保留历史助手正文到 assistant_text_bytes");
+		assert.equal(replaySnap.image_count, 1);
+		assert.equal(replaySnap.images[0].tool_name, "read");
+		assert.equal(replaySnap.images[0].source_type, "toolResult/read image");
+		const agyReadResult = replaySnap.results.find((r) => r.tool_name === "agy_read");
+		assert.ok(
+			agyReadResult && agyReadResult.text_bytes >= Buffer.byteLength(inlineMarkerBody, "utf8"),
+			`正文中行内出现 [End historical tool output] 不得提前截断，实际 text_bytes=${agyReadResult?.text_bytes}`,
+		);
+		assert.equal(
+			replaySnap.total_payload_bytes,
+			replaySnap.system_bytes +
+				replaySnap.user_text_bytes +
+				replaySnap.assistant_text_bytes +
+				replaySnap.tool_call_bytes +
+				replaySnap.tool_result_bytes +
+				replaySnap.image_payload_bytes +
+				replaySnap.tool_schema_bytes +
+				replaySnap.other_bytes,
+			"非 XML 历史重放分项之和必须与 total_payload_bytes 严格守恒",
+		);
+
+		// 验证空 id="" 的单条调用也能准确归入 tool_call_bytes，且未闭合多 `]` 不产生显著回溯耗时
+		const emptyIdOnlyMsg = Buffer.concat([
+			pbVarint(2, 1),
+			pbBytes(
+				3,
+				'<USER_REQUEST>\n<assistant model="gemini-4-neon">\n[Historical tool call: tool="agy_tool", id="", args={"k":1}]\n</assistant>\n</USER_REQUEST>',
+			),
+		]);
+		const emptyIdSnap = parseGenMetadataUpstreamRequest(pbBytes(1, pbBytes(2, emptyIdOnlyMsg)), 7);
+		assert.ok(emptyIdSnap && emptyIdSnap.tool_call_bytes > 0, '空 id="" 仍应计入 tool_call_bytes');
+
+		const unclosedStress = `${"[Historical tool output: " + "]".repeat(200) + "\n"}`.repeat(30) + "a".repeat(80_000);
+		const stressData = pbBytes(1, pbBytes(2, Buffer.concat([pbVarint(2, 1), pbBytes(3, `<USER_REQUEST>\n${unclosedStress}\n</USER_REQUEST>`)])));
+		const tStart = performance.now();
+		const stressSnap = parseGenMetadataUpstreamRequest(stressData, 8);
+		const elapsedMs = performance.now() - tStart;
+		assert.ok(stressSnap, "未闭合压力载荷应正常解析");
+		assert.ok(elapsedMs < 50, `未闭合头部含大量 ] 时不得出现明显回溯放大，实际=${elapsedMs.toFixed(2)}ms`);
 	});
 
 	it("剥离非 429 瞬时流重试告警行、过滤失败重试步生成记账并等待 status=2 运行中工具步骤落盘", async () => {

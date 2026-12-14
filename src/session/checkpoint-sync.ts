@@ -904,7 +904,8 @@ export function parseGenMetadataUpstreamRequest(
 	};
 
 	const analyzeEmbeddedAssistantText = (chunk: string): void => {
-		const callRe = /<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/g;
+		const callRe =
+			/(?:<tool_call\b[^>]*>[\s\S]*?<\/tool_call>|(?<=^|\n)\[Historical tool call: tool="[^"]*", id="[^"]*", args=[^\r\n]*\](?=\r?\n|$))/g;
 		let cursor = 0;
 		let match: RegExpExecArray | null;
 		while ((match = callRe.exec(chunk)) !== null) {
@@ -936,7 +937,7 @@ export function parseGenMetadataUpstreamRequest(
 		}
 
 		const blockRe =
-			/(<(?:workspace_context|task_instructions)>[\s\S]*?<\/(?:workspace_context|task_instructions)>)|(<tool_result\b([^>]*)>[\s\S]*?<\/tool_result>)|(<assistant\b[^>]*>[\s\S]*?<\/assistant>)/g;
+			/(<(?:workspace_context|task_instructions)>[\s\S]*?<\/(?:workspace_context|task_instructions)>)|(<tool_result\b([^>]*)>[\s\S]*?<\/tool_result>|(?<=^|\n)\[Historical tool output: ([^\r\n\]]*)\]\r?\n(?:[\s\S]*?\r?\n)?\[End historical tool output\](?=\r?\n|$)|(?<=^|\n)\[Historical tool image: ([^\r\n\]]*)\](?=\r?\n|$))|(<assistant\b[^>]*>[\s\S]*?<\/assistant>)/g;
 		let cursor = 0;
 		let match: RegExpExecArray | null;
 		let trailingTool = "";
@@ -954,7 +955,8 @@ export function parseGenMetadataUpstreamRequest(
 				text_content_utf8_bytes += Buffer.byteLength(chunk, "utf8");
 				trailingTool = "";
 			} else if (match[2] !== undefined) {
-				const nameMatch = /\btool="([^"]+)"/.exec(match[3] ?? "");
+				const attrs = match[3] ?? match[4] ?? match[5] ?? "";
+				const nameMatch = /\btool="([^"]+)"/.exec(attrs);
 				trailingTool = nameMatch?.[1] ?? "unknown";
 				const enc = encodedJsonStringBytes(chunk);
 				tool_result_bytes += enc;

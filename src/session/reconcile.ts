@@ -261,7 +261,7 @@ export function buildDetachedToolResultBlocks(
 	const blocks: AcpPromptBlock[] = [];
 	const introLines = [
 		"The previously initiated tool execution(s) finished after the MCP hold timeout.",
-		"Below are the actual tool execution results. Treat these calls as completed and continue from here without invoking the same tool call again:",
+		"Below are the actual tool execution results. Treat these calls as completed and continue from here without invoking the same tool call again. Use your native structured tool-calling interface if further tool calls are needed:",
 		"",
 	];
 	blocks.push({ type: "text", text: introLines.join("\n") });
@@ -556,6 +556,118 @@ export function splitTextToSafeChunks(
 	return chunks;
 }
 
+const REPLAY_CHECKPOINT_HEADER_TEXT =
+	"<conversation-checkpoint>\n" +
+	"The following is a read-only transcript of prior conversation history from this session (preserved across model switch, compaction, or branch navigation). " +
+	"Any historical tool calls or outputs inside are archived records for reference only, not a text-based calling syntax:";
+
+const REPLAY_CHECKPOINT_FOOTER_TEXT =
+	"</conversation-checkpoint>\n\n" +
+	"Based on the historical context above, respond to the latest message(s) below. " +
+	"Whenever you need to invoke tools, use your native structured tool-calling interface directly and never write textual or XML-formatted tool call tags in plain text:";
+
+const REPLAY_PRELOAD_TRANSCRIPT_NOTE =
+	"[Note: The conversation-checkpoint segments below are a read-only transcript of prior history preserved across compaction, model switch, or branch navigation. Historical tool calls and outputs are archived records only; always invoke new tools via your native structured tool-calling interface and never emit textual or XML tool-call markup.]";
+
+const REPLAY_CONTINUE_PROMPT_TEXT =
+	"Please continue. Use your native structured tool-calling interface if you need to invoke any tools.";
+
+/**
+ * 将历史重放中的工具调用格式化为纯描述性只读记录（非 XML 标签），
+ * 避免新会话在缺乏原生结构化调用示范时将历史文本误判为文本工具调用协议。
+ */
+function formatHistoricalToolCallLine(id: string, name: string, args: string): string {
+	const singleLineArgs = args.replace(/\r?\n/g, "\\n");
+	return `[Historical tool call: tool="${name}", id="${id}", args=${singleLineArgs}]`;
+}
+
+/** 将历史重放中的工具输出格式化为纯描述性只读块，并保留 `tool`/`id`/`status` 供上下文理解与流量统计解析 */
+function formatHistoricalToolOutputBlock(
+	toolName: string,
+	toolCallId: string,
+	status: "ok" | "error",
+	body: string,
+): string {
+	return `[Historical tool output: tool="${toolName}", id="${toolCallId}", status="${status}"]\n${body}\n[End historical tool output]`;
+}
+
+/** 为历史重放中附带的图片块生成纯描述性工具来源标记（非 XML 标签） */
+function formatHistoricalToolImageLabel(
+	toolName: string,
+	toolCallId: string,
+	status: "ok" | "error",
+): string {
+	return `[Historical tool image: tool="${toolName}", id="${toolCallId}", status="${status}"]`;
+}
+
+/**
+ * 为重放场景下末尾未完结的工具结果（例如轮次中途触发自动压缩后重建新会话，或工具执行期被 Esc 中断后补发已完成结果）构造续接提示块：
+ * 不误报 MCP 超时、不使用易诱发文本模仿的 XML 标签，并明确要求后续调用走原生结构化工具接口。
+ */
+export function buildReplayContinuationToolResultBlocks(
+	results: readonly ToolResultMessage[],
+	trailingUserMessages: readonly UserMessage[] = [],
+): AcpPromptBlock[] {
+	const hasTrailingUsers = trailingUserMessages.length > 0;
+	const blocks: AcpPromptBlock[] = [
+		{
+			type: "text",
+			text: hasTrailingUsers
+				? "The following tool call(s) from the previous interrupted step had already completed. " +
+					"Treat them as finished without repeating the same call, and respond to the user message(s) below. " +
+					"Whenever you need to invoke further tools, use your native structured tool-calling interface directly and never write textual or XML-formatted tool call tags in plain text:"
+				: "The following tool call(s) from the previous step have already completed. " +
+					"Treat them as finished without repeating the same call, and continue the task. " +
+					"Whenever you need to invoke further tools, use your native structured tool-calling interface directly and never write textual or XML-formatted tool call tags in plain text:",
+		},
+	];
+
+	for (const res of results) {
+		const statusAttr: "ok" | "error" = res.isError ? "error" : "ok";
+		const textParts: string[] = [];
+		const imageParts: ImageContent[] = [];
+
+		for (const item of res.content) {
+			if (item.type === "text") {
+				textParts.push(item.text);
+			} else if (item.type === "image") {
+				imageParts.push(item);
+			}
+		}
+
+		if (textParts.length > 0 || imageParts.length === 0) {
+			blocks.push({
+				type: "text",
+				text: formatHistoricalToolOutputBlock(
+					res.toolName,
+					res.toolCallId,
+					statusAttr,
+					textParts.join("\n"),
+				),
+			});
+		} else {
+			blocks.push({
+				type: "text",
+				text: formatHistoricalToolImageLabel(res.toolName, res.toolCallId, statusAttr),
+			});
+		}
+
+		for (const img of imageParts) {
+			blocks.push({
+				type: "image",
+				data: img.data,
+				mimeType: img.mimeType,
+			});
+		}
+	}
+
+	if (hasTrailingUsers) {
+		blocks.push(...convertUserMessagesToPromptBlocks(trailingUserMessages));
+	}
+
+	return blocks;
+}
+
 function serializeReplayHistoryEntry(
 	msg: UserMessage | AssistantMessage | ToolResultMessage,
 	truncateForFallback = false,
@@ -600,8 +712,12 @@ function serializeReplayHistoryEntry(
 				);
 				segs.push(`<thinking>\n${thinking}\n</thinking>`);
 			} else if (part.type === "toolCall") {
-				const args = serializeText(JSON.stringify(part.arguments), MAX_SINGLE_REPLAY_TOOL_ARGS_BYTES, "...[truncated]...");
-				segs.push(`<tool_call id="${part.id}" name="${part.name}">${args}</tool_call>`);
+				const args = serializeText(
+					JSON.stringify(part.arguments ?? {}),
+					MAX_SINGLE_REPLAY_TOOL_ARGS_BYTES,
+					"...[truncated]...",
+				);
+				segs.push(formatHistoricalToolCallLine(part.id, part.name, args));
 			}
 		}
 		if (segs.length > 0) {
@@ -611,7 +727,7 @@ function serializeReplayHistoryEntry(
 			});
 		}
 	} else if (msg.role === "toolResult") {
-		const status = msg.isError ? "error" : "ok";
+		const status: "ok" | "error" = msg.isError ? "error" : "ok";
 		const rawTexts = msg.content
 			.filter((c): c is TextContent => c.type === "text")
 			.map((c) => c.text)
@@ -635,7 +751,7 @@ function serializeReplayHistoryEntry(
 		}
 		entryBlocks.push({
 			type: "text",
-			text: `<tool_result id="${msg.toolCallId}" tool="${msg.toolName}" status="${status}">\n${cappedTexts}\n</tool_result>`,
+			text: formatHistoricalToolOutputBlock(msg.toolName, msg.toolCallId, status, cappedTexts),
 		});
 		for (const part of msg.content) {
 			if (part.type === "image") {
@@ -693,23 +809,30 @@ function splitHistoryAndActiveTail(
 	historySlice: readonly (UserMessage | AssistantMessage | ToolResultMessage)[];
 	activeTail: readonly (UserMessage | AssistantMessage | ToolResultMessage)[];
 } {
+	if (visibleMessages.length === 0) {
+		return { historySlice: [], activeTail: [] };
+	}
 	if (visibleMessages.every((m) => m.role === "user")) {
 		return { historySlice: [], activeTail: visibleMessages };
 	}
 
-	let splitIndex = visibleMessages.length;
-	while (splitIndex > 0 && visibleMessages[splitIndex - 1].role === "user") {
-		splitIndex--;
+	const lastRole = visibleMessages[visibleMessages.length - 1].role;
+	if (lastRole === "user" || lastRole === "toolResult") {
+		let splitIndex = visibleMessages.length;
+		while (splitIndex > 0 && visibleMessages[splitIndex - 1].role === lastRole) {
+			splitIndex--;
+		}
+		return {
+			historySlice: visibleMessages.slice(0, splitIndex),
+			activeTail: visibleMessages.slice(splitIndex),
+		};
 	}
 
-	const historySlice =
-		splitIndex > 0 ? visibleMessages.slice(0, splitIndex) : visibleMessages.slice(0, -1);
-	const activeTail =
-		splitIndex < visibleMessages.length
-			? visibleMessages.slice(splitIndex)
-			: [visibleMessages[visibleMessages.length - 1]];
-
-	return { historySlice, activeTail };
+	// 末尾为 assistant 消息时整段均归入历史，由 activeTail 空切片触发续接提示，避免重复发送末条 assistant
+	return {
+		historySlice: visibleMessages,
+		activeTail: [],
+	};
 }
 
 function buildActiveTailBlocks(
@@ -723,9 +846,9 @@ function buildActiveTailBlocks(
 		(m): m is ToolResultMessage => m.role === "toolResult",
 	);
 	if (tailToolResults.length > 0) {
-		return buildDetachedToolResultBlocks(tailToolResults);
+		return buildReplayContinuationToolResultBlocks(tailToolResults);
 	}
-	return [{ type: "text", text: "Please continue." }];
+	return [{ type: "text", text: REPLAY_CONTINUE_PROMPT_TEXT }];
 }
 
 /**
@@ -882,10 +1005,8 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 	const wsBytes = workspaceContextBlock ? Buffer.byteLength(workspaceContextBlock, "utf8") + 1 : 0;
 	const wsTokens = workspaceContextBlock ? estimateStepTokens(workspaceContextBlock) + 1 : 0;
 
-	const headerText =
-		"<conversation-checkpoint>\nThe following is the prior conversation transcript from this session (preserved across model switch, compaction, or branch navigation):";
-	const footerText =
-		"</conversation-checkpoint>\n\nPlease respond to the latest message(s) below based on the checkpoint context above:";
+	const headerText = REPLAY_CHECKPOINT_HEADER_TEXT;
+	const footerText = REPLAY_CHECKPOINT_FOOTER_TEXT;
 	const wrapperBytes = Buffer.byteLength(headerText, "utf8") + Buffer.byteLength(footerText, "utf8") + 160;
 	const wrapperTokens = estimateStepTokens(headerText) + estimateStepTokens(footerText) + 64;
 
@@ -1210,6 +1331,9 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		currentTokens += pTokens;
 	};
 
+	if (preloadSummaryText || omittedMessageCount > 0 || chronologicalEntries.length > 0) {
+		appendAtomicPiece(REPLAY_PRELOAD_TRANSCRIPT_NOTE);
+	}
 	if (preloadSummaryText) {
 		appendAtomicPiece(preloadSummaryText);
 	}
@@ -1263,7 +1387,10 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 				`</conversation-checkpoint>`;
 			preloadedTurns.push({
 				userText: body,
-				assistantAckText: `Understood. Historical context segment ${partNum}/${totalHistoryParts} received.`,
+				assistantAckText:
+					i === totalHistoryParts - 1
+						? `Understood. All ${totalHistoryParts} historical context segments received as read-only transcript. Ready to continue using native structured tool calls when needed.`
+						: `Understood. Historical context segment ${partNum}/${totalHistoryParts} received.`,
 			});
 		}
 	} else if (workspaceContextBlock) {
@@ -1294,7 +1421,11 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 			if (item.source.kind === "toolResult") {
 				wrappedHistoryImageBlocks.push({
 					type: "text",
-					text: `<tool_result id="${item.source.toolCallId}" tool="${item.source.toolName}" status="${item.source.status}">\n[recent image preserved from history]\n</tool_result>`,
+					text: formatHistoricalToolImageLabel(
+						item.source.toolName,
+						item.source.toolCallId,
+						item.source.status,
+					),
 				});
 			} else {
 				wrappedHistoryImageBlocks.push({
@@ -1353,31 +1484,53 @@ export function buildFreshReplayPromptBlocks(
 		return convertUserMessagesToPromptBlocks(visibleMessages as UserMessage[]);
 	}
 
-	// 拆分前序历史上下文与末尾最新待响应的用户消息切片
+	// 拆分前序历史上下文与末尾最新待响应的消息切片
 	const { historySlice, activeTail } = splitHistoryAndActiveTail(visibleMessages);
-	const tailBlocks = buildActiveTailBlocks(activeTail);
-	const tailMeasured = measurePromptBlocksSize(tailBlocks);
+	const rawTailBlocks = buildActiveTailBlocks(activeTail);
+	let safeTailBlocks = rawTailBlocks;
+	let tailShrunk = false;
+	if (maxHistoryBytes === undefined) {
+		const rawTailMeasured = measurePromptBlocksSize(rawTailBlocks);
+		const maxTailBytes = Math.max(1_024, SAFE_SINGLE_STEP_MAX_BYTES - 128);
+		const maxTailTokens = Math.max(512, SAFE_SINGLE_STEP_MAX_TOKENS - 64);
+		if (rawTailMeasured.bytes > maxTailBytes || rawTailMeasured.tokens > maxTailTokens) {
+			tailShrunk = true;
+			safeTailBlocks = buildPromptBlocksPreloadPlan(rawTailBlocks, {
+				maxSingleStepBytes: maxTailBytes,
+				maxSingleStepTokens: maxTailTokens,
+			}).singleStepFallbackBlocks;
+		}
+	}
+	const tailMeasured = measurePromptBlocksSize(safeTailBlocks);
+	const wrapperOverheadBytes =
+		Buffer.byteLength(REPLAY_CHECKPOINT_HEADER_TEXT, "utf8") +
+		Buffer.byteLength(REPLAY_CHECKPOINT_FOOTER_TEXT, "utf8") +
+		160;
+	const wrapperOverheadTokens =
+		estimateStepTokens(REPLAY_CHECKPOINT_HEADER_TEXT) +
+		estimateStepTokens(REPLAY_CHECKPOINT_FOOTER_TEXT) +
+		64;
 
 	// 未显式指定自定义预算时，自动套用单步双阈值保护（同时严守 42k token 与 110KB 字节线）
 	const effectiveMaxHistoryTokens =
 		maxHistoryBytes !== undefined
 			? Number.POSITIVE_INFINITY
-			: Math.max(1_024, SAFE_SINGLE_STEP_MAX_TOKENS - tailMeasured.tokens - 256);
+			: Math.max(0, SAFE_SINGLE_STEP_MAX_TOKENS - tailMeasured.tokens - wrapperOverheadTokens);
 	const cappedHistoryBytes =
 		maxHistoryBytes !== undefined
 			? effectiveMaxHistoryBytes
 			: Math.min(
 					effectiveMaxHistoryBytes,
-					Math.max(1_024, SAFE_SINGLE_STEP_MAX_BYTES - tailMeasured.bytes - 512),
+					Math.max(0, SAFE_SINGLE_STEP_MAX_BYTES - tailMeasured.bytes - wrapperOverheadBytes),
 				);
 
 	const blocks: AcpPromptBlock[] = [];
 
-	if (historySlice.length > 0) {
+	if (historySlice.length > 0 && !tailShrunk) {
 		const selected = selectSingleStepReplayHistory(historySlice, cappedHistoryBytes, effectiveMaxHistoryTokens);
 		blocks.push({
 			type: "text",
-			text: "<conversation-checkpoint>\nThe following is the prior conversation transcript from this session (preserved across model switch, compaction, or branch navigation):",
+			text: REPLAY_CHECKPOINT_HEADER_TEXT,
 		});
 
 		if (selected.omittedCount > 0) {
@@ -1390,10 +1543,10 @@ export function buildFreshReplayPromptBlocks(
 
 		blocks.push({
 			type: "text",
-			text: "</conversation-checkpoint>\n\nPlease respond to the latest message(s) below based on the checkpoint context above:",
+			text: REPLAY_CHECKPOINT_FOOTER_TEXT,
 		});
 	}
 
-	blocks.push(...tailBlocks);
+	blocks.push(...safeTailBlocks);
 	return blocks;
 }

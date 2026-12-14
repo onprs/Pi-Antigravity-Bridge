@@ -3411,6 +3411,188 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		}
 	});
 
+	it("轮次中途压缩失效旧会话后重建预注入会话：持久库与末轮续接均不含 XML 工具标签、不重复末条 toolResult 且不误报 MCP 超时", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-midturn-compact-replay-"));
+		const binPath = writeMockAgyExecutable(tmpRoot, { seedTemplateDbOnNew: true });
+		const geminiDir = path.join(tmpRoot, ".gemini");
+		const convDir = path.join(geminiDir, "antigravity-cli", "conversations");
+		fs.mkdirSync(convDir, { recursive: true });
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			agyBin: binPath,
+			toolMode: "hybrid",
+			geminiDir,
+			enableSqliteFork: true,
+		};
+
+		const pm = new AcpProcessManager();
+		const broker = new AgyTurnMirrorBroker();
+		const coord = new TurnCoordinator(createStubPiApi(), pm, broker, cfg);
+		const capturedPayloads: Array<{
+			sessionId: string;
+			prompt: Array<{ type: string; text?: string }>;
+			preloadedTurns?: Array<{ userText: string; assistantAckText: string }>;
+		}> = [];
+
+		try {
+			// 先建立一次活跃会话，再模拟 session_compact 回调执行 invalidatePiSession
+			const initialRes = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({ tools: [], messages: [{ role: "user", content: "FOLLOWUP_MSG:init", timestamp: 1 }] }),
+					{ sessionId: "pi-sess-midturn-compact" },
+				)
+				.result();
+			assert.equal(initialRes.stopReason, "stop");
+			const oldSessionId = initialRes.responseId!;
+
+			await coord.invalidatePiSession("pi-sess-midturn-compact");
+
+			// 构造压缩后保留多轮 agy_* 工具调用历史且停在并发双 toolResult 的中途状态
+			const compactedMessages: any[] = [
+				{
+					role: "user",
+					content: "The conversation history before this point was compacted into the following summary:\n<summary>UI redesign progress</summary>",
+					timestamp: 10,
+				},
+			];
+			for (let i = 0; i < 36; i++) {
+				compactedMessages.push(
+					{
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								id: `call_hist_${i}`,
+								name: "agy_read",
+								arguments: { path: `ui-design-v2/0${(i % 5) + 1}.svg`, range: [1, 400] },
+							},
+						],
+						api: "antigravity-acp",
+						provider: "antigravity",
+						model: "gemini-4-neon",
+						usage: {
+							input: 100,
+							output: 20,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 120,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: 100 + i * 2,
+					},
+					{
+						role: "toolResult",
+						toolCallId: `call_hist_${i}`,
+						toolName: "agy_read",
+						content: [{ type: "text", text: `COMPACT_HIST_${i}: ${"svg layout record 0123456789 ".repeat(110)}` }],
+						isError: false,
+						timestamp: 101 + i * 2,
+					},
+				);
+			}
+			compactedMessages.push(
+				{
+					role: "assistant",
+					content: [
+						{ type: "text", text: "即将写入新版重放页" },
+						{ type: "toolCall", id: "call_tail_edit", name: "agy_edit", arguments: { path: "05-replay-page.svg" } },
+						{ type: "toolCall", id: "call_tail_check", name: "agy_bash", arguments: { command: "ls -la" } },
+					],
+					api: "antigravity-acp",
+					provider: "antigravity",
+					model: "gemini-4-neon",
+					usage: {
+						input: 200,
+						output: 30,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 230,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "toolUse",
+					timestamp: 500,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "call_tail_edit",
+					toolName: "agy_edit",
+					content: [{ type: "text", text: "TAIL_EDIT_RESULT_UNIQUE_A" }],
+					isError: false,
+					timestamp: 501,
+				},
+				{
+					role: "toolResult",
+					toolCallId: "call_tail_check",
+					toolName: "agy_bash",
+					content: [{ type: "text", text: "TAIL_BASH_RESULT_UNIQUE_B" }],
+					isError: false,
+					timestamp: 502,
+				},
+			);
+
+			const resumed = await coord
+				.streamSimple(
+					{ ...TEST_MODEL, contextWindow: 1_000_000 },
+					normalizeContext({ tools: [], messages: compactedMessages }),
+					{
+						sessionId: "pi-sess-midturn-compact",
+						onPayload: (payload) => {
+							capturedPayloads.push(payload as any);
+						},
+					},
+				)
+				.result();
+
+			assert.equal(resumed.stopReason, "toolUse");
+			assert.ok(
+				resumed.content.some((c) => c.type === "toolCall" && c.name === "agy_edit"),
+				"hybrid 模式下重建会话后的续接应正常产出结构化原生工具调用",
+			);
+			const newSessionId = resumed.responseId!;
+			assert.notEqual(newSessionId, oldSessionId, "压缩后应重建全新 AGY 会话");
+			assert.equal(capturedPayloads.length, 1);
+
+			const payload = capturedPayloads[0];
+			assert.ok(
+				Array.isArray(payload.preloadedTurns) && payload.preloadedTurns.length >= 2,
+				"压缩后超长保留历史应触发多步 SQLite 预注入",
+			);
+
+			const preloadedText = payload.preloadedTurns.map((t) => `${t.userText}\n${t.assistantAckText}`).join("\n");
+			const promptText = payload.prompt
+				.filter((b) => b.type === "text")
+				.map((b) => b.text ?? "")
+				.join("\n");
+
+			// 校验预注入 SQLite 落盘内容与最终 session/prompt 载荷均不含 XML 工具协议标签和误报的 MCP 超时说明
+			const db = new DatabaseSync(path.join(convDir, `${newSessionId}.db`), { readOnly: true });
+			const dbStepsText = (db.prepare("SELECT step_payload FROM steps ORDER BY idx").all() as Array<{ step_payload: Uint8Array }>)
+				.map((r) => Buffer.from(r.step_payload).toString("utf8"))
+				.join("\n");
+			db.close();
+
+			for (const [label, txt] of [
+				["preloadedTurns", preloadedText],
+				["sqlite steps", dbStepsText],
+				["final prompt", promptText],
+			] as const) {
+				assert.doesNotMatch(txt, /<\/?(?:tool_call|tool_result)\b/, `${label} 不得包含 XML <tool_call>/<tool_result> 标签`);
+				assert.doesNotMatch(txt, /after the MCP hold timeout/i, `${label} 不得误报 MCP hold timeout`);
+			}
+
+			assert.ok(!preloadedText.includes("TAIL_EDIT_RESULT_UNIQUE_A"), "末尾 toolResult A 不得重复进入 preloadedTurns");
+			assert.ok(!preloadedText.includes("TAIL_BASH_RESULT_UNIQUE_B"), "末尾 toolResult B 不得重复进入 preloadedTurns");
+			assert.equal(promptText.split("TAIL_EDIT_RESULT_UNIQUE_A").length - 1, 1, "末尾 toolResult A 应在末轮 prompt 精确出现 1 次");
+			assert.equal(promptText.split("TAIL_BASH_RESULT_UNIQUE_B").length - 1, 1, "末尾 toolResult B 应在末轮 prompt 精确出现 1 次");
+			assert.match(promptText, /native structured tool-calling interface/i, "末轮续接应显式约束走原生结构化工具调用");
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
 	it("宿主 MCP 返回 > 9,600B 图片应延迟至同会话多模态 session/prompt 投递，<= 9,600B 小图直接走 MCP 内联", async () => {
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-mcp-deferred-img-"));
 		const mockBin = writeMockAgyExecutable(tmpRoot);
@@ -4140,6 +4322,11 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			assert.ok(
 				JSON.stringify(concPayload).includes("UNSENT_READ_RESULT_42"),
 				"中断前已完成的宿主工具结果应自动补发而非丢失",
+			);
+			assert.doesNotMatch(
+				JSON.stringify(concPayload),
+				/<\/?(?:tool_call|tool_result)\b|after the MCP hold timeout/i,
+				"Esc 中断后热会话补发工具结果不得误报 MCP 超时或输出 XML 工具标签",
 			);
 			assert.ok(
 				!JSON.stringify(concPayload).includes("Tool execution aborted"),

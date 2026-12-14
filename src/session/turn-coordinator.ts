@@ -119,6 +119,7 @@ import {
 	buildDetachedToolResultBlocks,
 	buildFreshReplayPlan,
 	buildPromptBlocksPreloadPlan,
+	buildReplayContinuationToolResultBlocks,
 	computeTranscriptDigest,
 	convertUserMessagesToPromptBlocks,
 	exceedsSafeSingleStepBudget,
@@ -1960,7 +1961,7 @@ export class TurnCoordinator {
 			return undefined;
 		}
 		if (unsentOkHostToolResults.length > 0) {
-			return buildDetachedToolResultBlocks(unsentOkHostToolResults, trailingUsers);
+			return buildReplayContinuationToolResultBlocks(unsentOkHostToolResults, trailingUsers);
 		}
 		const blocks = convertUserMessagesToPromptBlocks(trailingUsers);
 		return blocks.length > 0 ? blocks : undefined;
