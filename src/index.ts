@@ -12,6 +12,7 @@ import type {
 	TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { buildAgySpawnSpec, resolveAgyBinary } from "./acp/binary-resolver.ts";
+import { computeAgyAuthStateFingerprint } from "./acp/auth-state.ts";
 import { AcpProcessManager } from "./acp/process-manager.ts";
 import {
 	ANTIGRAVITY_API_ID,
@@ -92,14 +93,41 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	let currentConfig = loadBridgeConfig();
 	const processManager = new AcpProcessManager();
 	const mirrorBroker = new AgyTurnMirrorBroker();
-	const coordinator = new TurnCoordinator(pi, processManager, mirrorBroker, currentConfig);
+	const coordinator = new TurnCoordinator(pi, processManager, mirrorBroker, currentConfig, {
+		persistObservedLimits: true,
+	});
 	const toolActivation = new ToolActivationController(pi);
 
-	const cachedCatalog = readCachedCatalog();
+	let currentAuthFingerprint = computeAgyAuthStateFingerprint(currentConfig);
+	const cachedCatalog = readCachedCatalog(process.env, {
+		authFingerprint: currentAuthFingerprint,
+	});
 	if (cachedCatalog?.tier) {
 		coordinator.setLatestTier(cachedCatalog.tier);
 	}
 	let currentModels: ChatModelConfig[] = cachedCatalog?.models ?? getSeedModels();
+	let currentModelsUpdatedAt = cachedCatalog?.updatedAt ?? 0;
+	/** 认证切换代次：仅在实际切换账号或显式认证重置时推进 */
+	let providerAuthEpoch = 0;
+	/** 在线模型探测代次：仅在发起真实网络探测时推进，绝不被离线 refreshModels({ allowNetwork: false }) 干扰（P0-2） */
+	let onlineProbeEpoch = 0;
+
+	/** 统一检测认证指纹变化：切换账号后立即推进代次、清空旧账号 tier 并将模型目录重置为目标账号缓存或纯净官方种子 */
+	const reconcileProviderAuthState = (
+		nextAuthFp: string,
+		diskCache?: ReturnType<typeof readCachedCatalog>,
+	): boolean => {
+		if (nextAuthFp === currentAuthFingerprint) {
+			return false;
+		}
+		currentAuthFingerprint = nextAuthFp;
+		providerAuthEpoch++;
+		currentModels =
+			diskCache?.models && diskCache.models.length > 0 ? diskCache.models : getSeedModels();
+		currentModelsUpdatedAt = diskCache?.updatedAt ?? 0;
+		coordinator.setLatestTier(diskCache?.tier, true);
+		return true;
+	};
 
 	const buildProviderConfig = (models: ChatModelConfig[]): ProviderConfig => ({
 		name: "Google Antigravity (ACP)",
@@ -109,26 +137,53 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		models,
 		streamSimple: (model, context, options) => coordinator.streamSimple(model, context, options),
 		async refreshModels(refreshCtx) {
+			const expectedAuthFp = computeAgyAuthStateFingerprint(coordinator.config);
+			const diskForExpected = readCachedCatalog(process.env, {
+				authFingerprint: expectedAuthFp,
+			});
+			const authSwitched = reconcileProviderAuthState(expectedAuthFp, diskForExpected);
 			if (!refreshCtx.allowNetwork) {
-				const disk = readCachedCatalog();
-				if (disk?.tier) {
-					coordinator.setLatestTier(disk.tier);
-				}
-				if (disk?.models && disk.models.length > 0) {
-					currentModels = disk.models;
+				// 离线刷新绝不推进 onlineProbeEpoch，避免 Pi registerProvider 异步触发的离线刷新误杀在途在线探测（P0-2）
+				const diskUpdatedAt = diskForExpected?.updatedAt ?? 0;
+				if (
+					!authSwitched &&
+					diskForExpected?.models &&
+					diskForExpected.models.length > 0 &&
+					(currentModelsUpdatedAt === 0 || diskUpdatedAt >= currentModelsUpdatedAt)
+				) {
+					if (diskForExpected.tier) {
+						coordinator.setLatestTier(diskForExpected.tier);
+					}
+					currentModels = diskForExpected.models;
+					currentModelsUpdatedAt = diskUpdatedAt;
 				}
 				return currentModels;
 			}
+			const myAuthEpoch = providerAuthEpoch;
+			const myOnlineEpoch = ++onlineProbeEpoch;
 			const snapshot = await probeLiveAntigravityCatalog(
 				processManager,
 				coordinator.config,
 				process.cwd(),
 				{ signal: refreshCtx.signal, force: refreshCtx.force },
 			);
-			if (snapshot.tier) {
-				coordinator.setLatestTier(snapshot.tier);
+			const currentAuthFp = computeAgyAuthStateFingerprint(coordinator.config);
+			const changedDuringProbe = reconcileProviderAuthState(
+				currentAuthFp,
+				readCachedCatalog(process.env, { authFingerprint: currentAuthFp }),
+			);
+			if (
+				changedDuringProbe ||
+				myAuthEpoch !== providerAuthEpoch ||
+				myOnlineEpoch !== onlineProbeEpoch ||
+				refreshCtx.signal?.aborted ||
+				(snapshot.authFingerprint && snapshot.authFingerprint !== currentAuthFp)
+			) {
+				return currentModels;
 			}
+			coordinator.setLatestTier(snapshot.tier, true);
 			currentModels = snapshot.models;
+			currentModelsUpdatedAt = snapshot.updatedAt;
 			return snapshot.models;
 		},
 		oauth: {
@@ -146,17 +201,45 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 					throw new Error("未找到本机 agy 可执行文件，请先安装 Antigravity CLI。");
 				}
 
-				// 先探测当前本机 agy 是否已处于有效登录态
+				// 先探测当前本机 agy 是否已处于有效登录态（强制绕过短缓存并刷新连接池，避免 OS Keyring 登出后 15 秒内误命中旧态）
 				try {
+					const beforeLoginFp = computeAgyAuthStateFingerprint(coordinator.config);
+					if (
+						reconcileProviderAuthState(
+							beforeLoginFp,
+							readCachedCatalog(process.env, { authFingerprint: beforeLoginFp }),
+						)
+					) {
+						pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+					}
+					const myAuthEpoch = providerAuthEpoch;
+					const myOnlineEpoch = ++onlineProbeEpoch;
 					const snapshot = await probeLiveAntigravityCatalog(
 						processManager,
 						coordinator.config,
 						process.cwd(),
-						callbacks.signal,
+						{ signal: callbacks.signal, force: true, refreshAuth: true },
 					);
+					const liveAuthFp = computeAgyAuthStateFingerprint(coordinator.config);
+					const changedDuringLoginProbe = reconcileProviderAuthState(
+						liveAuthFp,
+						readCachedCatalog(process.env, { authFingerprint: liveAuthFp }),
+					);
+					if (changedDuringLoginProbe) {
+						pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+					}
 					if (snapshot.models.length > 0) {
-						currentModels = snapshot.models;
-						if (snapshot.tier) coordinator.setLatestTier(snapshot.tier);
+						if (
+							!changedDuringLoginProbe &&
+							myAuthEpoch === providerAuthEpoch &&
+							myOnlineEpoch === onlineProbeEpoch &&
+							(!snapshot.authFingerprint || snapshot.authFingerprint === liveAuthFp)
+						) {
+							currentModels = snapshot.models;
+							currentModelsUpdatedAt = snapshot.updatedAt;
+							coordinator.setLatestTier(snapshot.tier, true);
+							pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+						}
 						return {
 							access: SENTINEL_API_KEY,
 							refresh: SENTINEL_API_KEY,
@@ -220,6 +303,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		},
 		{
 			shouldHideMirrorDeclarations: () => toolActivation.shouldHideMirrorDeclarations(),
+			resolveAgySessionId: (ctx) => coordinator.getActiveAgySessionId(ctx),
 		},
 	);
 	for (const tool of mirrorTools) {
@@ -235,19 +319,46 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		options?: { refreshAuth?: boolean },
 	): Promise<number> => {
 		const signal = overrideSignal ?? ctx.signal;
+		const beforeAuthFp = computeAgyAuthStateFingerprint(coordinator.config);
+		if (
+			reconcileProviderAuthState(
+				beforeAuthFp,
+				readCachedCatalog(process.env, { authFingerprint: beforeAuthFp }),
+			)
+		) {
+			pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+		}
+		if (options?.refreshAuth) {
+			providerAuthEpoch++;
+		}
+		const myAuthEpoch = providerAuthEpoch;
+		const myOnlineEpoch = ++onlineProbeEpoch;
 		const snapshot = await probeLiveAntigravityCatalog(
 			processManager,
 			coordinator.config,
 			ctx.cwd,
 			{ signal, force: true, refreshAuth: options?.refreshAuth },
 		);
-		if (signal?.aborted) {
+		const currentAuthFp = computeAgyAuthStateFingerprint(coordinator.config);
+		const changedDuringProbe = reconcileProviderAuthState(
+			currentAuthFp,
+			readCachedCatalog(process.env, { authFingerprint: currentAuthFp }),
+		);
+		if (changedDuringProbe) {
+			pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+		}
+		if (
+			changedDuringProbe ||
+			signal?.aborted ||
+			myAuthEpoch !== providerAuthEpoch ||
+			myOnlineEpoch !== onlineProbeEpoch ||
+			(snapshot.authFingerprint && snapshot.authFingerprint !== currentAuthFp)
+		) {
 			return currentModels.length;
 		}
-		if (snapshot.tier) {
-			coordinator.setLatestTier(snapshot.tier);
-		}
+		coordinator.setLatestTier(snapshot.tier, true);
 		currentModels = snapshot.models;
+		currentModelsUpdatedAt = snapshot.updatedAt;
 		pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 		return currentModels.length;
@@ -281,12 +392,18 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			cwd: ctx.cwd,
 			isProjectTrusted: ctx.isProjectTrusted(),
 		});
+		const nextAuthFingerprint = computeAgyAuthStateFingerprint(currentConfig);
 		coordinator.setConfig(currentConfig);
 		coordinator.setActiveContext(ctx);
 		toolActivation.syncForContext(ctx, currentConfig);
 
-		// 若首次加载尚无本地缓存快照或缓存已超过 6 小时，复用内置 Singleflight 后台静默探测一次最新模型目录
-		const diskCache = readCachedCatalog();
+		// 若首次加载尚无本地缓存快照、切换了账号或缓存已超过 6 小时，立即隔离旧账号模型并后台静默探测最新模型目录
+		const diskCache = readCachedCatalog(process.env, {
+			authFingerprint: nextAuthFingerprint,
+		});
+		if (reconcileProviderAuthState(nextAuthFingerprint, diskCache)) {
+			pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+		}
 		const isCacheStale =
 			!diskCache ||
 			typeof diskCache.updatedAt !== "number" ||
@@ -314,8 +431,12 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		const isAgyAssistantTurn =
 			event.message.role === "assistant" &&
 			event.message.provider === ANTIGRAVITY_PROVIDER_ID;
-		if (!isAgyModel && !isAgyAssistantTurn) {
-			if (isVirtualModelSelection(ctx.model)) {
+		// 仅允许真实由 Antigravity 产出的轮次推进同步水位与落盘锚点，杜绝外部 Provider 流式期间切回 AGY 污染同步前缀（P1-6）
+		if (!isAgyAssistantTurn) {
+			if (isAgyModel && event.outcome === "aborted") {
+				coordinator.cancelActiveTurnForPiSession(ctx.sessionManager.getSessionId());
+			}
+			if (isAgyModel || isVirtualModelSelection(ctx.model)) {
 				updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 			}
 			return;
@@ -347,13 +468,22 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 	});
 
-	pi.on("session_compact", async (_event, ctx) => {
-		// 上下文压缩完成后关闭旧 ACP 会话，使下一轮请求自动携带压缩摘要开启轻装新会话
-		await coordinator.invalidatePiSession(ctx.sessionManager.getSessionId());
+	pi.on("session_before_compact", async (event, ctx) => {
+		return coordinator.tryProvideBackendCompactionForAutoCompact(event, ctx);
+	});
+
+	pi.on("session_compact_failed", (_event, ctx) => {
+		coordinator.handleSessionCompactFailed(ctx);
+	});
+
+	pi.on("session_compact", async (event, ctx) => {
+		// 若本次压缩同步自当前活跃 AGY 会话的原生 Checkpointer，则原地保留热会话；否则关闭旧会话使下一轮轻装重启
+		await coordinator.handleSessionCompact(event, ctx);
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
+		coordinator.handleSessionCompactFailed(ctx);
 		coordinator.setActiveContext(ctx);
 		toolActivation.syncForContext(ctx, coordinator.config);
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());

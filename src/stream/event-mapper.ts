@@ -519,9 +519,9 @@ export class StepStreamWriter {
 		});
 	}
 
-	/** 以 `toolUse` 结束当前切片步，并支持写入单步归因 Usage（供窗口进度条、缓存命中率与单步 TPS 实时计算） */
-	finishWithToolUse(stepUsage?: Usage): void {
-		if (this.terminated) return;
+	/** 收口待发送文本与未闭合块并预置 toolUse 终态消息（不触发 stream done/end），供协调器完成异步边界核验后原子提交 */
+	prepareToolUseMessage(stepUsage?: Usage): AssistantMessage {
+		if (this.terminated) return this.message;
 		this.flushHeldText();
 		this.ensureStarted();
 		this.closeOpenBlock();
@@ -531,6 +531,13 @@ export class StepStreamWriter {
 		}
 		calculateCost(this.model, this.message.usage);
 		this.message.stopReason = "toolUse";
+		return this.message;
+	}
+
+	/** 以 `toolUse` 结束当前切片步，并支持写入单步归因 Usage（供窗口进度条、缓存命中率与单步 TPS 实时计算） */
+	finishWithToolUse(stepUsage?: Usage): void {
+		if (this.terminated) return;
+		this.prepareToolUseMessage(stepUsage);
 		this.terminated = true;
 		this.stream.push({
 			type: "done",

@@ -1,14 +1,23 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AssistantMessage, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
+import type {
+	AssistantMessage,
+	ImageContent,
+	ToolResultMessage,
+	UserMessage,
+} from "@earendil-works/pi-ai";
 import type { CustomEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
 	type BridgeConfig,
 	type ToolMode,
 	resolveAgyConversationsDir,
 } from "../config.ts";
-import { computeTranscriptDigest, type PreloadedSqliteTurn } from "./reconcile.ts";
+import {
+	computeStrictCompactionDigest,
+	computeTranscriptDigest,
+	type PreloadedSqliteTurn,
+} from "./reconcile.ts";
 
 export const AGY_SESSION_ANCHOR_CUSTOM_TYPE = "antigravity-acp-state";
 
@@ -24,8 +33,23 @@ export interface BackendCheckpointAnchor {
 	stepIdx: number;
 	/** 该次 Checkpointer 触发时已总结覆盖的 Pi 可见消息数量（即 `[0, messageCount)`） */
 	messageCount: number;
-	/** `[0, messageCount)` 前缀消息的确定性摘要，用于跨分支与重启校验 */
+	/** `[0, messageCount)` 前缀消息的结构摘要，用于跨分支与重启校验 */
 	transcriptDigest: string;
+	/** 可选：`[0, messageCount)` 前缀消息的严格全内容摘要（含工具正文、图片哈希与会话身份，供破坏性压缩边界校验） */
+	strictDigest?: string;
+	/** 可选：该检查点是否已经完整通过前序连续性与步落盘正向证明，可供破坏性自动压缩与路径 3 重建截断历史前缀（P0-A） */
+	provenForAutoCompact?: boolean;
+}
+
+export interface VerifiedStepBoundaryAnchor {
+	/** SQLite 中已严格验证落盘的已完成生成步索引 */
+	maxStepIdx: number;
+	/** 该步号严格证明覆盖的 Pi 可见消息前缀数量 */
+	messageCount: number;
+	/** 对应前缀的标准内容摘要 */
+	transcriptDigest: string;
+	/** 对应前缀的严格全内容摘要（含工具正文、图片哈希与会话归属） */
+	strictDigest: string;
 }
 
 export interface AgySessionAnchor {
@@ -52,6 +76,10 @@ export interface AgySessionAnchor {
 	usedTokens?: number;
 	/** 可选：后端 AGY 原生 Checkpointer 最近一次触发边界（供被迫重建时复用摘要，防止倒灌压缩前旧历史） */
 	backendCheckpoint?: BackendCheckpointAnchor;
+	/** 可选：已严格证明落盘到 SQLite 的真实历史覆盖边界（与已同步消息数严格分离，恢复时绝不臆造覆盖证明） */
+	verifiedStepBoundary?: VerifiedStepBoundaryAnchor;
+	/** 可选：已通过 `session_before_compact` 同步落盘至 Pi 的最近一次后端 Checkpointer `stepIdx`，跨重启防重复复用旧摘要 */
+	lastSyncedToPiCheckpointStepIdx?: number;
 	/** 可选的本地 SQLite 会话数据库检查点水位 */
 	dbCheckpoint?: SqliteDbCheckpoint;
 }
@@ -170,9 +198,16 @@ export function findLatestBackendCheckpointForHistory(options: {
 			continue;
 		}
 		if (!hasLocalConversationDb(config, anchor.agySessionId)) continue;
+		// P0-2 / P0-A：路径 3 重建会截断丢弃 [0, messageCount) 历史前缀，必须同时具备严格全内容摘要与
+		// `provenForAutoCompact === true` 正向覆盖证明；缺失任一项或为 false 的锚点一律保守跳过改走常规重放。
+		if (!ckpt.strictDigest || ckpt.provenForAutoCompact !== true) continue;
 
-		const sliceDigest = computeTranscriptDigest(priorMessages.slice(0, ckpt.messageCount));
-		if (sliceDigest === ckpt.transcriptDigest) {
+		const prefixSlice = priorMessages.slice(0, ckpt.messageCount);
+		const sliceDigest = computeTranscriptDigest(prefixSlice);
+		if (
+			sliceDigest === ckpt.transcriptDigest &&
+			computeStrictCompactionDigest(prefixSlice) === ckpt.strictDigest
+		) {
 			best = { agySessionId: anchor.agySessionId, checkpoint: ckpt };
 		}
 	}
@@ -278,11 +313,69 @@ export interface SqliteGenerationUsage {
 	plannedToolCalls?: number;
 }
 
+export interface SqlitePostCheckpointStepsSummary {
+	/** 检查点之后存在的 `USER_INPUT`（`step_type = 14`）步数 */
+	userInputs: number;
+	/** 检查点之后存在的 `PLANNER_RESPONSE`（`step_type = 15`）步数 */
+	plannerResponses: number;
+	/** 检查点之后存在的原生工具执行（`step_type = 132`）步数 */
+	toolSteps: number;
+	/** 检查点之后存在的其他非检查点步骤数 */
+	otherSteps: number;
+	/** 检查点之后的总步数 */
+	totalSteps: number;
+}
+
+export interface ExpectedUserInputItem {
+	/** 规范化后的完整用户文本片段列表（空数组表示纯图片输入） */
+	textParts: readonly string[];
+	/** 本条用户消息附带图片的 SHA-256 十六进制哈希列表 */
+	imageHashes: readonly string[];
+}
+
+export interface ExpectedToolResultItem {
+	/** 工具调用唯一 ID */
+	toolCallId: string;
+	/** 可选：预期工具名称（供 `agy_mcp_*` 在 `step_type = 132` 回退时核验 `mcp_pi_tools_<toolName>` 归属） */
+	toolName?: string;
+	/** 规范化后的完整工具结果正文（用于精确全等匹配，杜绝占位符与子串绕过） */
+	fullText?: string;
+	/** 可选：工具结果内全部图片原始解码字节的 SHA-256 十六进制哈希列表（保持多重集频次） */
+	imageHashes?: readonly string[];
+}
+
+export interface ExpectedStepInputEvidence {
+	/** 本步相比前置已同步前缀全部新增的用户消息（按发送顺序完整列出） */
+	userMessages: readonly ExpectedUserInputItem[];
+	/** 本步相比前置已同步前缀全部新增的工具结果消息（按发送顺序完整列出） */
+	toolResults: readonly ExpectedToolResultItem[];
+	/** 本步新增切片中是否出现意外消息角色（如未预期 assistant），出现时保守拒绝路径 B */
+	hasUnexpectedRoles: boolean;
+}
+
 export interface SqliteCheckpointStepInfo {
 	stepIdx: number;
 	summary?: string;
 	/** 该次 Checkpointer 压缩调用本身的提示词总量（input + cacheRead + cacheWrite），反映实际触发水位 */
 	triggerPromptTokens?: number;
+	/** 该检查点步之前已落盘的最大非-CHECKPOINT 步索引（不存在时为 `-1`），用于正向证明本步输入已在该检查点前落盘 */
+	latestNonCheckpointStepBeforeIdx?: number;
+	/** 该检查点步之后在 SQLite 中已落盘的步骤分布，用于证明该检查点之后是否已发生新一轮对话 */
+	stepsAfterCheckpoint?: SqlitePostCheckpointStepsSummary;
+}
+
+export interface SqliteCheckpointStepStatusInfo extends SqliteCheckpointStepInfo {
+	/** 该步是否已完成（`status === 3`） */
+	completed: boolean;
+	/** 该步是否仍在后端执行中（`status === 1 || status === 2`） */
+	inProgress: boolean;
+	/** 本地数据库存在但本次读取因锁冲突/IO 异常失败（状态不确定，绝不能误判为“无新检查点”） */
+	readError?: boolean;
+}
+
+export interface SqliteNativeToolResult {
+	text?: string;
+	images?: ImageContent[];
 }
 
 export interface SqliteUpstreamImageSnapshot {
@@ -659,7 +752,841 @@ export async function readCurrentMaxSqliteCheckpointStepIdx(
 }
 
 /**
- * 以只读方式读取指定水位之后最新完成的 AGY 原生 `CHECKPOINT`（`step_type = 23`）步及其摘要文本与触发水位。
+ * 核验指定会话在严格区间 `(afterStepIdx, upperExclusiveStepIdx)` 内是否存在已完成的 `USER_INPUT`（`step_type = 14, status = 3`）步。
+ * 供路径 2/3 重建会话首轮重放落盘后校验回复归属并建立新基线边界（P1-1）。
+ */
+export async function hasPersistedReplayUserStepBetween(
+	config: BridgeConfig,
+	agySessionId: string,
+	afterStepIdx: number,
+	upperExclusiveStepIdx: number,
+): Promise<boolean> {
+	if (!agySessionId || upperExclusiveStepIdx <= afterStepIdx + 1) return false;
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return false;
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return false;
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	try {
+		db = openSqliteWithTimeout(sqlite, dbPath, true, 300);
+		const row = db
+			.prepare(
+				`SELECT 1 AS ok FROM steps
+				WHERE idx > ? AND idx < ? AND step_type = 14 AND status = 3
+					AND step_payload IS NOT NULL AND length(step_payload) > 0
+				LIMIT 1`,
+			)
+			.get(afterStepIdx, upperExclusiveStepIdx) as { ok?: number } | undefined;
+		return row?.ok === 1;
+	} catch {
+		return false;
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+/** 读取指定会话当前已落盘的最大已完成 `PLANNER_RESPONSE`（`step_type = 15, status = 3`）步索引，不存在时返回 `-1` */
+export async function readCurrentMaxSqlitePlannerStepIdx(
+	config: BridgeConfig,
+	agySessionId: string,
+): Promise<number> {
+	if (!agySessionId) return -1;
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return -1;
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return -1;
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	try {
+		db = openSqliteWithTimeout(sqlite, dbPath, true, 300);
+		const row = db
+			.prepare(
+				"SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM steps WHERE step_type = 15 AND status = 3",
+			)
+			.get() as { maxIdx: number } | undefined;
+		return typeof row?.maxIdx === "number" ? row.maxIdx : -1;
+	} catch {
+		return -1;
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+function normalizeStepVerificationText(raw: string): string {
+	return raw.replace(/\r\n/g, "\n").trim();
+}
+
+function stripOptionalLeadingWorkspaceContext(text: string): string {
+	const normalized = normalizeStepVerificationText(text);
+	const stripped = normalized.replace(/^<workspace_context>[\s\S]*?<\/workspace_context>\s*/, "");
+	return stripped.trim();
+}
+
+export interface ParsedUserInputStepPayload {
+	/** 规范化后的独立候选全文列表（`f19.f2` 与拼接的 `f19.f3[].f1` 分开保存，不重复拼接） */
+	candidateTexts: string[];
+	/** `f19.f9[].f2` 图片原始字节的 SHA-256 十六进制哈希列表（保持多重集频次） */
+	imageHashes: string[];
+}
+
+/**
+ * 解析 AGY `USER_INPUT`（`step_type = 14`）Protobuf 载荷中的完整用户输入文本与媒体图片 SHA-256 哈希。
+ * 结构：`CortexStep.field 19 (userInput)` -> `field 2 (user_response)`、`repeated field 3 (items -> field 1 text)`、
+ * `repeated field 9 (media -> field 1 mimeType, field 2 rawBytes)`。
+ */
+export function parseUserInputStepPayload(
+	stepPayload: Uint8Array,
+): ParsedUserInputStepPayload | undefined {
+	if (!stepPayload || stepPayload.byteLength === 0) return undefined;
+	if (stepPayload.byteLength > MAX_SQLITE_NATIVE_TOOL_ROW_PAYLOAD_BYTES) return undefined;
+	const topFields = parseRawProtobufFields(stepPayload);
+	const f19 = topFields.find((f) => f.field === 19 && f.sub && f.sub.byteLength > 0);
+	if (!f19?.sub) return undefined;
+	const userFields = parseRawProtobufFields(f19.sub);
+	const candidateTexts: string[] = [];
+	const itemTexts: string[] = [];
+	const imageHashes: string[] = [];
+
+	for (const uf of userFields) {
+		if (uf.field === 2 && uf.sub && uf.sub.byteLength > 0) {
+			const txt = normalizeStepVerificationText(utf8Decoder.decode(uf.sub));
+			if (txt) candidateTexts.push(txt);
+		} else if (uf.field === 3 && uf.sub && uf.sub.byteLength > 0) {
+			const itemFields = parseRawProtobufFields(uf.sub);
+			for (const itf of itemFields) {
+				if (itf.field === 1 && itf.sub && itf.sub.byteLength > 0) {
+					const txt = normalizeStepVerificationText(utf8Decoder.decode(itf.sub));
+					if (txt) itemTexts.push(txt);
+				}
+			}
+		} else if (uf.field === 9 && uf.sub && uf.sub.byteLength > 0) {
+			const mediaFields = parseRawProtobufFields(uf.sub);
+			const dataField = mediaFields.find((m) => m.field === 2 && m.sub && m.sub.byteLength > 0);
+			if (dataField?.sub) {
+				imageHashes.push(crypto.createHash("sha256").update(dataField.sub).digest("hex"));
+			}
+		}
+	}
+	if (itemTexts.length > 0) {
+		for (const sep of ["\n", "\n\n", ""]) {
+			const joined = itemTexts.join(sep);
+			if (joined && !candidateTexts.includes(joined)) {
+				candidateTexts.push(joined);
+			}
+		}
+	}
+	return { candidateTexts, imageHashes };
+}
+
+/** 兼容旧导出：从 `step_type = 14` 提取主用户输入全文 */
+export function parseUserInputStepText(stepPayload: Uint8Array): string | undefined {
+	const parsed = parseUserInputStepPayload(stepPayload);
+	return parsed?.candidateTexts[0];
+}
+
+export interface ParsedPlannerResponseStepPayload {
+	/** `f20.f1` (`response`) 与 `f20.f8` (`modified_response`) 规范化候选回复正文 */
+	responseTexts: string[];
+	/** `f20.f7` (`repeated ToolCall`) 解析出的结构化工具调用数量 */
+	toolCallCount: number;
+	/** 是否包含工具调用载荷（仅由 `f20.f7` 决定，绝不将 `f20.f3` 纯 thinking 误判为工具调用） */
+	hasToolOrPlanPayload: boolean;
+	/** `f20.f7[].f1` 内含结构化工具调用 ID 列表，供精确归属校验 */
+	toolCallIds: string[];
+	/** `f20.f7[].f2` 内含结构化工具调用名称列表，供 `agy_mcp_*` 工具名校验 */
+	toolCallNames: string[];
+}
+
+/**
+ * 解析 AGY `PLANNER_RESPONSE`（`step_type = 15`）Protobuf 载荷，核验该生成步与本轮助手回复的归属关系（P0-1）：
+ * 真实结构：`CortexStep.field 20 (plannerResponse)` -> `field 1 (response)`、`field 3 (thinking)`、
+ * `repeated field 7 (ToolCall -> field 1 id, field 2 name, field 3 argsJson)`、`field 8 (modified_response)`。
+ */
+export function parsePlannerResponseStepPayload(
+	stepPayload: Uint8Array,
+): ParsedPlannerResponseStepPayload | undefined {
+	if (!stepPayload || stepPayload.byteLength === 0) return undefined;
+	if (stepPayload.byteLength > MAX_SQLITE_NATIVE_TOOL_ROW_PAYLOAD_BYTES) return undefined;
+	const topFields = parseRawProtobufFields(stepPayload);
+	const f20 = topFields.find((f) => f.field === 20 && f.sub && f.sub.byteLength > 0);
+	if (!f20?.sub) return undefined;
+	const plannerFields = parseRawProtobufFields(f20.sub);
+	const responseTexts: string[] = [];
+	const toolCallIds: string[] = [];
+	const toolCallNames: string[] = [];
+	let toolCallCount = 0;
+	for (const pf of plannerFields) {
+		if ((pf.field === 1 || pf.field === 8) && pf.sub && pf.sub.byteLength > 0) {
+			const txt = normalizeStepVerificationText(utf8Decoder.decode(pf.sub));
+			if (txt && !responseTexts.includes(txt)) {
+				responseTexts.push(txt);
+			}
+		} else if (pf.field === 7 && pf.sub && pf.sub.byteLength > 0) {
+			toolCallCount++;
+			const tcInner = parseRawProtobufFields(pf.sub);
+			const idField = tcInner.find((f) => f.field === 1 && f.sub && f.sub.byteLength > 0);
+			if (idField?.sub) {
+				const idStr = utf8Decoder.decode(idField.sub).trim();
+				if (idStr && /^[A-Za-z0-9_.:-]+$/.test(idStr)) {
+					toolCallIds.push(idStr);
+				}
+			}
+			const nameField = tcInner.find((f) => f.field === 2 && f.sub && f.sub.byteLength > 0);
+			if (nameField?.sub) {
+				const nameStr = utf8Decoder.decode(nameField.sub).trim();
+				if (nameStr && /^[A-Za-z0-9_.:/-]+$/.test(nameStr)) {
+					toolCallNames.push(nameStr);
+				}
+			}
+		}
+		// 注：pf.field === 3 为纯 thinking 文本，严禁按子 message 解析或置为工具调用标记
+	}
+	return {
+		responseTexts,
+		toolCallCount,
+		hasToolOrPlanPayload: toolCallCount > 0,
+		toolCallIds,
+		toolCallNames,
+	};
+}
+
+function multisetContainsAll(
+	available: readonly string[],
+	required: readonly string[],
+): boolean {
+	if (required.length === 0) return true;
+	const counts = new Map<string, number>();
+	for (const item of available) {
+		counts.set(item, (counts.get(item) ?? 0) + 1);
+	}
+	for (const req of required) {
+		const remain = counts.get(req) ?? 0;
+		if (remain <= 0) return false;
+		counts.set(req, remain - 1);
+	}
+	return true;
+}
+
+function consumeMultisetExact(
+	available: string[],
+	required: readonly string[],
+): boolean {
+	if (required.length === 0) return true;
+	if (!multisetContainsAll(available, required)) {
+		return false;
+	}
+	for (const req of required) {
+		const idx = available.indexOf(req);
+		if (idx >= 0) {
+			available.splice(idx, 1);
+		}
+	}
+	return true;
+}
+
+interface ParsedXmlToolResultBlock {
+	id: string;
+	body: string;
+	used: boolean;
+}
+
+const TOOL_RESULT_XML_OPEN_TAG_REGEX = /^<tool_result\b([^>]*)>/;
+const TOOL_RESULT_XML_CLOSE_TAG = "</tool_result>";
+const TOOL_RESULT_XML_ID_ATTR_REGEX = /(?:^|\s)id=(?:"([^"]*)"|'([^']*)')/;
+const DEFERRED_IMAGE_NOTE_SUFFIX_REGEX =
+	/\n\[Attached \d+ image\(s\) from tool "[^"]+" below\]$/;
+const DEFERRED_PURE_IMAGE_BODY_REGEX =
+	/^\[Attached \d+ image\(s\) from tool "[^"]+" delivered via multimodal prompt\]$/;
+const DEFERRED_TRAILING_CONTINUE_NOTE_REGEX =
+	/\s*(?:Please inspect the attached tool result image\(s\) above and continue\.|Please continue using the tool output\(s\) above\.)$/;
+
+/**
+ * 严格顶层解析 Bridge 发出的 `<tool_result id="...">BODY</tool_result>` 延迟/剥离投递块（P1-7）：
+ * - 仅允许剥离可选前置 `<workspace_context>` 与尾随续接提示句后，整段文本恰好由若干连续顶层 `<tool_result>...</tool_result>` 组成；
+ * - 拒绝含散落上下文文本、未配对标签或正文内嵌 `</tool_result><tool_result ...>` 伪造块的步（返回 `[]`）。
+ */
+function extractToolResultXmlBlocks(text: string): ParsedXmlToolResultBlock[] {
+	const cleaned = stripOptionalLeadingWorkspaceContext(text)
+		.replace(DEFERRED_TRAILING_CONTINUE_NOTE_REGEX, "")
+		.trim();
+	if (!cleaned.startsWith("<tool_result") || !cleaned.endsWith(TOOL_RESULT_XML_CLOSE_TAG)) {
+		return [];
+	}
+
+	const blocks: ParsedXmlToolResultBlock[] = [];
+	let pos = 0;
+	while (pos < cleaned.length) {
+		while (pos < cleaned.length && /\s/.test(cleaned[pos])) {
+			pos++;
+		}
+		if (pos >= cleaned.length) break;
+		const openMatch = TOOL_RESULT_XML_OPEN_TAG_REGEX.exec(cleaned.slice(pos));
+		if (!openMatch) {
+			return [];
+		}
+		const attrs = openMatch[1] ?? "";
+		const idMatch = TOOL_RESULT_XML_ID_ATTR_REGEX.exec(attrs);
+		const id = (idMatch?.[1] ?? idMatch?.[2] ?? "").trim();
+		if (!id) {
+			return [];
+		}
+		const bodyStart = pos + openMatch[0].length;
+		const closeIdx = cleaned.indexOf(TOOL_RESULT_XML_CLOSE_TAG, bodyStart);
+		if (closeIdx === -1) {
+			return [];
+		}
+		const rawBody = cleaned.slice(bodyStart, closeIdx);
+		// 若正文内部包含嵌套开标签，保守判定存在标签歧义/伪造风险，拒绝整步解析
+		if (/<tool_result\b/i.test(rawBody)) {
+			return [];
+		}
+		blocks.push({
+			id,
+			body: normalizeStepVerificationText(rawBody),
+			used: false,
+		});
+		pos = closeIdx + TOOL_RESULT_XML_CLOSE_TAG.length;
+	}
+	return blocks;
+}
+
+function matchesExpectedUserTextExactly(
+	parsed: ParsedUserInputStepPayload,
+	expectedTextParts: readonly string[],
+): boolean {
+	const cleanedParts = expectedTextParts
+		.map((p) => normalizeStepVerificationText(p))
+		.filter((p) => p.length > 0);
+	if (cleanedParts.length === 0) {
+		// 纯图片消息：不得放行带无关文本的步（除非剥离 workspace_context 后为空）
+		return parsed.candidateTexts.every((t) => stripOptionalLeadingWorkspaceContext(t).length === 0);
+	}
+	const expectedCandidates = new Set<string>([
+		cleanedParts.join("\n"),
+		cleanedParts.join("\n\n"),
+		cleanedParts.join(""),
+	]);
+	for (const rawCand of parsed.candidateTexts) {
+		const norm = normalizeStepVerificationText(rawCand);
+		const stripped = stripOptionalLeadingWorkspaceContext(rawCand);
+		if (expectedCandidates.has(norm) || expectedCandidates.has(stripped)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function matchesSingleUserInputStep(
+	parsed: ParsedUserInputStepPayload,
+	expectedTextParts: readonly string[],
+	expectedImageHashes: readonly string[],
+): boolean {
+	if (!multisetContainsAll(parsed.imageHashes, expectedImageHashes)) {
+		return false;
+	}
+	if (expectedImageHashes.length > 0 && expectedTextParts.length === 0) {
+		return matchesExpectedUserTextExactly(parsed, []);
+	}
+	return matchesExpectedUserTextExactly(parsed, expectedTextParts);
+}
+
+const MAX_INPUT_EVIDENCE_SCAN_TOTAL_BYTES = 4 * 1024 * 1024;
+const MAX_INPUT_EVIDENCE_CANDIDATES = 24;
+
+/**
+ * 核验指定 `step_type = 15`（`PLANNER_RESPONSE`）已完成步是否真实归属于本轮 `assistantMessage`（P0-1）：
+ * - 同一只读事务快照 + SQL 载荷长度上限约束读取；
+ * - 拒绝空载荷或缺失 `f20` 的步；
+ * - 若助手消息包含非空文本正文，SQLite `f20.f1` / `f20.f8` 必须与之规范化全等（若同时含工具调用，亦须存在有效工具/规划负载）；
+ * - 若助手消息为纯工具调用（`toolCall` 无文本），`f20` 必须包含有效工具/规划负载且不含无关回复文本，并在解析出原生 `toolCallIds` 时校验归属。
+ */
+export async function verifyPlannerStepMatchesAssistant(
+	config: BridgeConfig,
+	agySessionId: string,
+	plannerStepIdx: number,
+	assistantMessage: AssistantMessage | undefined,
+): Promise<boolean> {
+	if (!agySessionId || plannerStepIdx < 0 || !assistantMessage || assistantMessage.role !== "assistant") {
+		return false;
+	}
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return false;
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return false;
+
+	const expectedText = normalizeStepVerificationText(
+		assistantMessage.content
+			.filter((b): b is { type: "text"; text: string } => b.type === "text")
+			.map((b) => b.text)
+			.join("\n"),
+	);
+	const toolCallBlocks = assistantMessage.content.filter(
+		(b): b is Extract<typeof b, { type: "toolCall" }> => b.type === "toolCall",
+	);
+	const hasToolCalls = toolCallBlocks.length > 0;
+	const expectedNativeToolCallIds = toolCallBlocks
+		.map((b) => b.id.trim())
+		.filter((id) => id.length > 0 && !id.startsWith("agy_mcp_"));
+	const expectedMcpToolNames = toolCallBlocks
+		.filter((b) => b.id.trim().startsWith("agy_mcp_"))
+		.map((b) => b.name.trim())
+		.filter((n) => n.length > 0);
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	let inReadTx = false;
+	try {
+		db = openSqliteWithTimeout(sqlite, dbPath, true, 300);
+		db.exec("BEGIN DEFERRED");
+		inReadTx = true;
+		const row = db
+			.prepare(
+				`SELECT step_payload FROM steps
+				WHERE idx = ? AND step_type = 15 AND status = 3
+					AND step_payload IS NOT NULL AND length(step_payload) > 0 AND length(step_payload) <= ?`,
+			)
+			.get(plannerStepIdx, MAX_SQLITE_NATIVE_TOOL_ROW_PAYLOAD_BYTES) as
+			| { step_payload?: Uint8Array | null }
+			| undefined;
+		if (!row?.step_payload || row.step_payload.byteLength === 0) {
+			return false;
+		}
+		const parsed = parsePlannerResponseStepPayload(row.step_payload);
+		if (!parsed) return false;
+		if (hasToolCalls) {
+			if (parsed.toolCallCount < toolCallBlocks.length) {
+				return false;
+			}
+			// 原生工具调用强制逐一校验 f20.f7[].f1 toolCallId，绝不因 SQLite 未解出 ID 而跳过（P0-1）
+			if (
+				expectedNativeToolCallIds.length > 0 &&
+				!expectedNativeToolCallIds.every((id) => parsed.toolCallIds.includes(id))
+			) {
+				return false;
+			}
+			// 宿主 MCP 工具（agy_mcp_*）在 SQLite 含工具名时核验 mcp_pi_tools_<name> 多重集归属
+			if (expectedMcpToolNames.length > 0 && parsed.toolCallNames.length > 0) {
+				const parsedMcpNormalizedNames = parsed.toolCallNames
+					.filter((n) => n.startsWith("mcp_pi_tools_"))
+					.map((n) => n.slice("mcp_pi_tools_".length));
+				if (!multisetContainsAll(parsedMcpNormalizedNames, expectedMcpToolNames)) {
+					return false;
+				}
+			}
+		}
+		if (expectedText.length > 0) {
+			if (!parsed.responseTexts.some((t) => t === expectedText)) {
+				return false;
+			}
+			if (hasToolCalls && !parsed.hasToolOrPlanPayload) {
+				return false;
+			}
+			return true;
+		}
+		if (hasToolCalls) {
+			return parsed.hasToolOrPlanPayload && parsed.responseTexts.length === 0;
+		}
+		return false;
+	} catch {
+		return false;
+	} finally {
+		if (db && inReadTx) {
+			try {
+				db.exec("ROLLBACK");
+			} catch {
+				// 忽略
+			}
+		}
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+/**
+ * 在严格区间 `(afterStepIdx, upperExclusiveStepIdx)` 内以单一只读事务快照正向核验本步**全部**新增输入消息均已真实落盘且完整内容/哈希/ID 匹配（P0-1 / P0-2 / P1-B）：
+ * - 用户消息：绝不截断、绝不用 `includes()`，要求全部新增用户消息的完整规范化正文精确相等且全部图片 SHA-256 多重集完全匹配；
+ * - 工具结果：
+ *   1. 对 `step_type = 132` 与 `step_type = 14` XML `<tool_result>` 全部执行严格一对一消费扣减（杜绝多条同文 `agy_mcp_*` 复用单行）；
+ *   2. `step_type = 132` 精确 ID 匹配同样强制校验规范化正文与图片 SHA-256 全等（杜绝延迟占位符冒充完整输出）；
+ *   3. `step_type = 14` 工具结果仅接受严格解析的 `<tool_result id="...">BODY</tool_result>` 块精确比对 `id` 与内部 `BODY`（杜绝 `"ok"` 误命中 `status="ok"` 与尾部篡改）；
+ *   4. 强制校验 `ToolResultMessage` 中全部图片字节 SHA-256，纯图片工具结果绝不对零图片 SQLite 行返回 `true`；
+ * - 任何缺失、不完整、内容篡改、图片缺失、超预算或意外角色均保守返回 `false`。
+ */
+export async function verifyStepInputPersistedBeforeCheckpoint(
+	config: BridgeConfig,
+	agySessionId: string,
+	afterStepIdx: number,
+	upperExclusiveStepIdx: number,
+	expected: ExpectedStepInputEvidence | undefined,
+): Promise<boolean> {
+	if (
+		!agySessionId ||
+		!expected ||
+		expected.hasUnexpectedRoles ||
+		(expected.userMessages.length === 0 && expected.toolResults.length === 0) ||
+		upperExclusiveStepIdx <= afterStepIdx + 1
+	) {
+		return false;
+	}
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return false;
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return false;
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	let inReadTx = false;
+	try {
+		db = openSqliteWithTimeout(sqlite, dbPath, true, 300);
+		db.exec("BEGIN DEFERRED");
+		inReadTx = true;
+
+		const cands = db
+			.prepare(
+				`SELECT idx, step_type, length(step_payload) AS payload_len
+				FROM steps
+				WHERE idx > ? AND idx < ? AND step_type IN (14, 132) AND status = 3
+					AND step_payload IS NOT NULL AND length(step_payload) > 0 AND length(step_payload) <= ?
+				ORDER BY idx ASC
+				LIMIT ?`,
+			)
+			.all(
+				afterStepIdx,
+				upperExclusiveStepIdx,
+				MAX_SQLITE_NATIVE_TOOL_ROW_PAYLOAD_BYTES,
+				MAX_INPUT_EVIDENCE_CANDIDATES,
+			) as Array<{ idx: number; step_type: number; payload_len: number }>;
+		if (cands.length === 0) {
+			return false;
+		}
+
+		const selectPayloadBounded = db.prepare(
+			"SELECT step_payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
+		);
+		let scannedBytes = 0;
+		const parsedUserSteps: Array<ParsedUserInputStepPayload & { consumedByUserStage: boolean }> = [];
+		const parsedToolSteps: Array<{
+			toolCallId: string;
+			toolName?: string;
+			text?: string;
+			imageHashes: string[];
+			used: boolean;
+		}> = [];
+
+		for (const cand of cands) {
+			const remaining = MAX_INPUT_EVIDENCE_SCAN_TOTAL_BYTES - scannedBytes;
+			if (cand.payload_len > remaining || remaining <= 0) {
+				break;
+			}
+			const row = selectPayloadBounded.get(cand.idx, remaining) as
+				| { step_payload?: Uint8Array | null }
+				| undefined;
+			if (!row?.step_payload || row.step_payload.byteLength === 0) continue;
+			scannedBytes += Math.max(cand.payload_len, row.step_payload.byteLength);
+			if (cand.step_type === 14) {
+				const parsedUser = parseUserInputStepPayload(row.step_payload);
+				if (parsedUser) {
+					parsedUserSteps.push({ ...parsedUser, consumedByUserStage: false });
+				}
+			} else if (cand.step_type === 132) {
+				const parsedTool = parseNativeToolStepResult(row.step_payload);
+				if (parsedTool) {
+					const imageHashes = (parsedTool.images ?? []).map((img) =>
+						crypto.createHash("sha256").update(Buffer.from(img.data, "base64")).digest("hex"),
+					);
+					parsedToolSteps.push({
+						toolCallId: parsedTool.toolCallId,
+						toolName: parsedTool.toolName,
+						text: parsedTool.text,
+						imageHashes,
+						used: false,
+					});
+				}
+			}
+		}
+
+		// 1. 若本步含新增用户消息，必须完整证明全部新增用户消息的正文与图片哈希全部精确落盘，并消费对应步防阶段 2 重复计数（P1-7）
+		if (expected.userMessages.length > 0) {
+			if (parsedUserSteps.length === 0) {
+				return false;
+			}
+			const combinedTextParts = expected.userMessages.flatMap((u) => u.textParts);
+			const combinedImageHashes = expected.userMessages.flatMap((u) => u.imageHashes);
+			const matchedCombinedStep = parsedUserSteps.find((step) =>
+				matchesSingleUserInputStep(step, combinedTextParts, combinedImageHashes),
+			);
+			if (matchedCombinedStep) {
+				matchedCombinedStep.consumedByUserStage = true;
+			} else {
+				let matchedAsSequence = false;
+				const matchedSeqSteps: Array<(typeof parsedUserSteps)[number]> = [];
+				if (
+					expected.userMessages.length > 1 &&
+					parsedUserSteps.length >= expected.userMessages.length
+				) {
+					let cursor = 0;
+					for (const step of parsedUserSteps) {
+						const target = expected.userMessages[cursor];
+						if (target && matchesSingleUserInputStep(step, target.textParts, target.imageHashes)) {
+							matchedSeqSteps.push(step);
+							cursor++;
+							if (cursor === expected.userMessages.length) {
+								matchedAsSequence = true;
+								break;
+							}
+						}
+					}
+				}
+				if (!matchedAsSequence) {
+					return false;
+				}
+				for (const step of matchedSeqSteps) {
+					step.consumedByUserStage = true;
+				}
+			}
+		}
+
+		// 2. 若本步含新增工具结果，两趟严格匹配（先精确 ID 再 MCP 归属回退）并校验图片多重集精确相等（P1-7 / P1-8）
+		if (expected.toolResults.length > 0) {
+			// 仅扫描未被阶段 1 用户消息消费的 step_type=14 步，彻底杜绝普通用户步与单张图片在两阶段被重复计入
+			const userStepXmlStates = parsedUserSteps
+				.filter((us) => !us.consumedByUserStage)
+				.map((us) => {
+					let xmlBlocks: ParsedXmlToolResultBlock[] = [];
+					for (const candText of us.candidateTexts) {
+						const extracted = extractToolResultXmlBlocks(candText);
+						if (extracted.length > 0) {
+							xmlBlocks = extracted;
+							break;
+						}
+					}
+					return {
+						xmlBlocks,
+						remainingImageHashes: [...us.imageHashes],
+					};
+				});
+
+			const matchesToolStepPayload = (
+				ts: (typeof parsedToolSteps)[number],
+				normExpectedText: string,
+				expectedImages: readonly string[],
+				idExactMatch: boolean,
+			): boolean => {
+				// 单工具步要求图片多重集精确相等（杜绝纯图片步冒充空结果或缺失/多余图片漏检，P1-8）
+				if (
+					ts.imageHashes.length !== expectedImages.length ||
+					!multisetContainsAll(ts.imageHashes, expectedImages)
+				) {
+					return false;
+				}
+				const normStepText = ts.text !== undefined ? normalizeStepVerificationText(ts.text) : "";
+				if (normExpectedText.length > 0) {
+					return normStepText === normExpectedText;
+				}
+				if (expectedImages.length > 0) {
+					return normStepText.length === 0;
+				}
+				return idExactMatch && normStepText.length === 0;
+			};
+
+			const matchedFlags = expected.toolResults.map(() => false);
+
+			// Pass 1：优先匹配全部精确 toolCallId 的 step_type = 132，杜绝 agy_mcp_* 回退贪心抢占原生工具步（P1-8）
+			for (let idx = 0; idx < expected.toolResults.length; idx++) {
+				const item = expected.toolResults[idx];
+				const id = item.toolCallId.trim();
+				if (!id) continue;
+				const normExpectedText = item.fullText ? normalizeStepVerificationText(item.fullText) : "";
+				const expectedImages = item.imageHashes ?? [];
+				for (const ts of parsedToolSteps) {
+					if (ts.used || ts.toolCallId !== id) continue;
+					if (!matchesToolStepPayload(ts, normExpectedText, expectedImages, true)) {
+						continue;
+					}
+					ts.used = true;
+					matchedFlags[idx] = true;
+					break;
+				}
+			}
+
+			// Pass 2：剩余未匹配项按规则尝试 agy_mcp_*（必须为 mcp_pi_tools_* 工具名匹配）或 step_type = 14 顶层 XML 块
+			for (let idx = 0; idx < expected.toolResults.length; idx++) {
+				if (matchedFlags[idx]) continue;
+				const item = expected.toolResults[idx];
+				const id = item.toolCallId.trim();
+				const expectedToolName = item.toolName?.trim() || "";
+				const normExpectedText = item.fullText ? normalizeStepVerificationText(item.fullText) : "";
+				const expectedImages = item.imageHashes ?? [];
+				let matched = false;
+
+				if (id.startsWith("agy_mcp_") && (normExpectedText.length > 0 || expectedImages.length > 0)) {
+					for (const ts of parsedToolSteps) {
+						if (ts.used) continue;
+						// 严格验证该 step_type=132 真实归属宿主 mcp_pi_tools_*，绝不允许 AGY 原生工具步冒充（P1-8）
+						if (!ts.toolName || !ts.toolName.startsWith("mcp_pi_tools_")) {
+							continue;
+						}
+						if (
+							expectedToolName &&
+							ts.toolName.slice("mcp_pi_tools_".length) !== expectedToolName
+						) {
+							continue;
+						}
+						if (!matchesToolStepPayload(ts, normExpectedText, expectedImages, false)) {
+							continue;
+						}
+						ts.used = true;
+						matched = true;
+						break;
+					}
+				}
+
+				if (!matched && id.length > 0) {
+					outerXml: for (const usState of userStepXmlStates) {
+						if (!multisetContainsAll(usState.remainingImageHashes, expectedImages)) {
+							continue;
+						}
+						for (const block of usState.xmlBlocks) {
+							if (block.used || block.id !== id) continue;
+							if (normExpectedText.length > 0) {
+								const effectiveBody =
+									expectedImages.length > 0
+										? block.body.replace(DEFERRED_IMAGE_NOTE_SUFFIX_REGEX, "").trim()
+										: block.body;
+								if (effectiveBody !== normExpectedText) {
+									continue;
+								}
+							} else if (expectedImages.length > 0) {
+								if (
+									block.body.length > 0 &&
+									!DEFERRED_PURE_IMAGE_BODY_REGEX.test(block.body)
+								) {
+									continue;
+								}
+							} else if (block.body.length > 0) {
+								continue;
+							}
+							if (!consumeMultisetExact(usState.remainingImageHashes, expectedImages)) {
+								continue;
+							}
+							block.used = true;
+							matched = true;
+							break outerXml;
+						}
+					}
+				}
+
+				if (!matched) {
+					return false;
+				}
+			}
+		}
+
+		return true;
+	} catch {
+		return false;
+	} finally {
+		if (db && inReadTx) {
+			try {
+				db.exec("ROLLBACK");
+			} catch {
+				// 忽略
+			}
+		}
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+/** 读取指定会话当前已落盘的最大非-CHECKPOINT（`step_type != 23`）步索引，不存在时返回 `-1` */
+export async function readCurrentMaxSqliteNonCheckpointStepIdx(
+	config: BridgeConfig,
+	agySessionId: string,
+): Promise<number> {
+	if (!agySessionId) return -1;
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return -1;
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return -1;
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	try {
+		db = openSqliteWithTimeout(sqlite, dbPath, true, 300);
+		const row = db
+			.prepare("SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM steps WHERE step_type != 23")
+			.get() as { maxIdx: number } | undefined;
+		return typeof row?.maxIdx === "number" ? row.maxIdx : -1;
+	} catch {
+		return -1;
+	} finally {
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+function readLatestNonCheckpointStepBefore(
+	db: import("node:sqlite").DatabaseSync,
+	checkpointStepIdx: number,
+): number {
+	const row = db
+		.prepare("SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM steps WHERE idx < ? AND step_type != 23")
+		.get(checkpointStepIdx) as { maxIdx?: number } | undefined;
+	return typeof row?.maxIdx === "number" ? row.maxIdx : -1;
+}
+
+function readStepsAfterCheckpoint(
+	db: import("node:sqlite").DatabaseSync,
+	checkpointStepIdx: number,
+): SqlitePostCheckpointStepsSummary {
+	const rows = db
+		.prepare("SELECT step_type FROM steps WHERE idx > ? ORDER BY idx ASC")
+		.all(checkpointStepIdx) as Array<{ step_type?: number }>;
+	let userInputs = 0;
+	let plannerResponses = 0;
+	let toolSteps = 0;
+	let otherSteps = 0;
+	for (const r of rows) {
+		const st = r.step_type;
+		if (st === 14) {
+			userInputs++;
+		} else if (st === 15) {
+			plannerResponses++;
+		} else if (st === 132) {
+			toolSteps++;
+		} else if (st !== 23) {
+			otherSteps++;
+		}
+	}
+	return {
+		userInputs,
+		plannerResponses,
+		toolSteps,
+		otherSteps,
+		totalSteps: rows.length,
+	};
+}
+
+const MAX_SQLITE_CHECKPOINT_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_SQLITE_STEP_METADATA_BYTES = 4 * 1024 * 1024;
+
+/**
+ * 以只读单快照事务读取指定水位之后最新完成的 AGY 原生 `CHECKPOINT`（`step_type = 23`）步及其摘要文本与触发水位（P1-9）。
  */
 export async function readLatestSqliteCheckpointStep(
 	config: BridgeConfig,
@@ -673,13 +1600,26 @@ export async function readLatestSqliteCheckpointStep(
 	if (!sqlite) return undefined;
 
 	let db: import("node:sqlite").DatabaseSync | undefined;
+	let inReadTx = false;
 	try {
 		db = openSqliteWithTimeout(sqlite, dbPath, true, 300);
+		db.exec("BEGIN DEFERRED");
+		inReadTx = true;
 		const row = db
 			.prepare(
-				"SELECT idx, step_payload, metadata FROM steps WHERE step_type = 23 AND status = 3 AND idx > ? ORDER BY idx DESC LIMIT 1",
+				`SELECT idx,
+					CASE WHEN length(step_payload) <= ? THEN step_payload ELSE NULL END AS step_payload,
+					CASE WHEN length(metadata) <= ? THEN metadata ELSE NULL END AS metadata
+				FROM steps
+				WHERE step_type = 23 AND status = 3 AND idx > ?
+				ORDER BY idx DESC
+				LIMIT 1`,
 			)
-			.get(afterStepIdx) as
+			.get(
+				MAX_SQLITE_CHECKPOINT_PAYLOAD_BYTES,
+				MAX_SQLITE_STEP_METADATA_BYTES,
+				afterStepIdx,
+			) as
 			| { idx: number; step_payload?: Uint8Array | null; metadata?: Uint8Array | null }
 			| undefined;
 		if (!row || typeof row.idx !== "number") {
@@ -696,20 +1636,442 @@ export async function readLatestSqliteCheckpointStep(
 		const promptSum = metaUsage
 			? metaUsage.inputTokens + metaUsage.cacheReadTokens + metaUsage.cacheWriteTokens
 			: 0;
+		const latestNonCheckpointStepBeforeIdx = readLatestNonCheckpointStepBefore(db, row.idx);
+		const stepsAfterCheckpoint = readStepsAfterCheckpoint(db, row.idx);
 		return {
 			stepIdx: row.idx,
 			summary,
 			...(promptSum > 0 ? { triggerPromptTokens: promptSum } : {}),
+			latestNonCheckpointStepBeforeIdx,
+			stepsAfterCheckpoint,
 		};
 	} catch {
 		return undefined;
 	} finally {
+		if (db && inReadTx) {
+			try {
+				db.exec("ROLLBACK");
+			} catch {
+				// 忽略
+			}
+		}
 		try {
 			db?.close();
 		} catch {
 			// 忽略
 		}
 	}
+}
+
+/**
+ * 以只读单快照事务探测指定水位之后最新的有效 AGY 原生 `CHECKPOINT`（`step_type = 23, status IN (1, 2, 3)`）步状态。
+ * 忽略失败/取消死步（`status = 4/5`），防止其遮蔽此前已完成的原生压缩或阻断旧检查点作废（P1-9）。
+ */
+export async function readLatestSqliteCheckpointStepStatus(
+	config: BridgeConfig,
+	agySessionId: string,
+	afterStepIdx = -1,
+): Promise<SqliteCheckpointStepStatusInfo | undefined> {
+	if (!agySessionId) return undefined;
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return undefined;
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite) return undefined;
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	let inReadTx = false;
+	try {
+		db = openSqliteWithTimeout(sqlite, dbPath, true, 300);
+		db.exec("BEGIN DEFERRED");
+		inReadTx = true;
+		const row = db
+			.prepare(
+				`SELECT idx, status,
+					CASE WHEN length(step_payload) <= ? THEN step_payload ELSE NULL END AS step_payload,
+					CASE WHEN length(metadata) <= ? THEN metadata ELSE NULL END AS metadata
+				FROM steps
+				WHERE step_type = 23 AND status IN (1, 2, 3) AND idx > ?
+				ORDER BY idx DESC
+				LIMIT 1`,
+			)
+			.get(
+				MAX_SQLITE_CHECKPOINT_PAYLOAD_BYTES,
+				MAX_SQLITE_STEP_METADATA_BYTES,
+				afterStepIdx,
+			) as
+			| {
+					idx: number;
+					status: number;
+					step_payload?: Uint8Array | null;
+					metadata?: Uint8Array | null;
+			  }
+			| undefined;
+		if (!row || typeof row.idx !== "number") {
+			return undefined;
+		}
+		const completed = row.status === 3;
+		const inProgress = row.status === 1 || row.status === 2;
+		const summary =
+			completed && row.step_payload && row.step_payload.byteLength > 0
+				? parseCheckpointStepSummary(row.step_payload)
+				: undefined;
+		const metaUsage =
+			completed && row.metadata && row.metadata.byteLength > 0
+				? parseStepMetadataGenerationUsage(row.metadata, row.idx)
+				: undefined;
+		const promptSum = metaUsage
+			? metaUsage.inputTokens + metaUsage.cacheReadTokens + metaUsage.cacheWriteTokens
+			: 0;
+		const latestNonCheckpointStepBeforeIdx = readLatestNonCheckpointStepBefore(db, row.idx);
+		const stepsAfterCheckpoint = readStepsAfterCheckpoint(db, row.idx);
+		return {
+			stepIdx: row.idx,
+			completed,
+			inProgress,
+			summary,
+			...(promptSum > 0 ? { triggerPromptTokens: promptSum } : {}),
+			latestNonCheckpointStepBeforeIdx,
+			stepsAfterCheckpoint,
+		};
+	} catch {
+		return {
+			stepIdx: -1,
+			completed: false,
+			inProgress: false,
+			readError: true,
+		};
+	} finally {
+		if (db && inReadTx) {
+			try {
+				db.exec("ROLLBACK");
+			} catch {
+				// 忽略
+			}
+		}
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+const MAX_SQLITE_NATIVE_TOOL_TEXT_BYTES = 64_000;
+const MAX_SQLITE_NATIVE_TOOL_SINGLE_IMAGE_BYTES = 1_500_000;
+const MAX_SQLITE_NATIVE_TOOL_TOTAL_IMAGE_BYTES = 3_000_000;
+const MAX_SQLITE_NATIVE_TOOL_IMAGES = 4;
+const MAX_SQLITE_NATIVE_TOOL_SCAN_STEPS = 80;
+const MAX_SQLITE_NATIVE_TOOL_ROW_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_SQLITE_NATIVE_TOOL_SCAN_TOTAL_BYTES = 24 * 1024 * 1024;
+const VALID_IMAGE_MIME_REGEX = /^image\/[a-z0-9.+-]+$/i;
+
+function utf8LeadByteLength(byte: number): number {
+	if (byte < 0x80) return 1;
+	if ((byte & 0xe0) === 0xc0) return 2;
+	if ((byte & 0xf0) === 0xe0) return 3;
+	if ((byte & 0xf8) === 0xf0) return 4;
+	return 1;
+}
+
+/** 严格按 UTF-8 码点边界截取前缀，绝不产出 `` 替换字符且结果严格 `<= maxBytes` */
+function sliceUtf8PrefixBytesSafe(bytes: Uint8Array, maxBytes: number): string {
+	if (maxBytes <= 0 || bytes.byteLength === 0) return "";
+	if (bytes.byteLength <= maxBytes) {
+		return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+	}
+	let i = maxBytes - 1;
+	while (i > 0 && (bytes[i] & 0xc0) === 0x80) {
+		i--;
+	}
+	const leadLen = utf8LeadByteLength(bytes[i]);
+	const end = i + leadLen <= maxBytes ? i + leadLen : i;
+	return Buffer.from(bytes.buffer, bytes.byteOffset, end).toString("utf8");
+}
+
+/** 严格按 UTF-8 码点边界截取后缀，绝不产出 `` 替换字符且结果严格 `<= maxBytes` */
+function sliceUtf8SuffixBytesSafe(bytes: Uint8Array, maxBytes: number): string {
+	if (maxBytes <= 0 || bytes.byteLength === 0) return "";
+	if (bytes.byteLength <= maxBytes) {
+		return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+	}
+	let start = bytes.byteLength - maxBytes;
+	while (start < bytes.byteLength && (bytes[start] & 0xc0) === 0x80) {
+		start++;
+	}
+	return Buffer.from(bytes.buffer, bytes.byteOffset + start, bytes.byteLength - start).toString("utf8");
+}
+
+/** 对已知合法 UTF-8 字节缓冲区按码点边界执行头尾有界截断，严格保证输出 UTF-8 字节数 `<= maxBytes` */
+function truncateValidUtf8BytesBounded(
+	validUtf8Bytes: Uint8Array,
+	maxBytes: number,
+	reportedTotalBytes: number,
+): string {
+	const marker = `\n...[native tool output truncated; total ${reportedTotalBytes} bytes]...\n`;
+	const markerBytes = Buffer.byteLength(marker, "utf8");
+	const budget = Math.max(0, maxBytes - markerBytes);
+	if (budget < 16) {
+		return sliceUtf8PrefixBytesSafe(validUtf8Bytes, maxBytes);
+	}
+	const headBudget = Math.floor(budget * 0.65);
+	const tailBudget = budget - headBudget;
+	const head = sliceUtf8PrefixBytesSafe(validUtf8Bytes, headBudget);
+	const tail = sliceUtf8SuffixBytesSafe(validUtf8Bytes, tailBudget).trimEnd();
+	return `${head}${marker}${tail}`;
+}
+
+/** 在 UTF-8 解码前直接按字节边界执行头尾截断，并在非法字节替换为 U+FFFD 膨胀时做二次有界收口，严格保证任何输入均 `<= maxBytes` */
+function decodeNativeToolTextBytesBounded(rawBytes: Uint8Array, maxBytes: number): string {
+	const totalBytes = rawBytes.byteLength;
+	let decoded: string;
+	if (totalBytes <= maxBytes) {
+		decoded = utf8Decoder.decode(rawBytes).trimEnd();
+	} else {
+		decoded = truncateValidUtf8BytesBounded(rawBytes, maxBytes, totalBytes);
+	}
+	// 防御异常/损坏非合法 UTF-8 字节经替换字符 U+FFFD（3 字节）膨胀突破 maxBytes 上限
+	if (Buffer.byteLength(decoded, "utf8") > maxBytes) {
+		const normalizedBytes = Buffer.from(decoded, "utf8");
+		decoded = truncateValidUtf8BytesBounded(normalizedBytes, maxBytes, totalBytes);
+	}
+	return decoded;
+}
+
+/**
+ * 解析 AGY 本地 SQLite `steps.step_payload`（`step_type = 132` 原生通用工具步）中的工具调用 ID、文本输出与内联图片。
+ * 结构：
+ * - `CortexStep.field 5 (metadata)` -> `field 4 (toolCall)` -> `field 1 (toolCallId)`
+ * - `CortexStep.field 140 (genericToolCall)` -> `field 2 (result)` -> `field 1 (text)` / `repeated field 4 (media: f1=mimeType, f2=bytes)`
+ */
+export function parseNativeToolStepResult(
+	stepPayload: Uint8Array,
+	expectedToolCallId?: string,
+): { toolCallId: string; toolName?: string; text?: string; images?: ImageContent[] } | undefined {
+	if (!stepPayload || stepPayload.byteLength === 0) return undefined;
+	if (stepPayload.byteLength > MAX_SQLITE_NATIVE_TOOL_ROW_PAYLOAD_BYTES) return undefined;
+	const topFields = parseRawProtobufFields(stepPayload);
+
+	let toolCallId = "";
+	let toolName: string | undefined;
+	const metaField = topFields.find((f) => f.field === 5 && f.sub && f.sub.byteLength > 0);
+	if (metaField?.sub) {
+		const metaFields = parseRawProtobufFields(metaField.sub);
+		const toolCallField = metaFields.find((f) => f.field === 4 && f.sub && f.sub.byteLength > 0);
+		if (toolCallField?.sub) {
+			const tcFields = parseRawProtobufFields(toolCallField.sub);
+			const idField = tcFields.find((f) => f.field === 1 && f.sub && f.sub.byteLength > 0);
+			if (idField?.sub) {
+				toolCallId = utf8Decoder.decode(idField.sub).trim();
+			}
+			const nameField = tcFields.find((f) => f.field === 2 && f.sub && f.sub.byteLength > 0);
+			if (nameField?.sub) {
+				const decodedName = utf8Decoder.decode(nameField.sub).trim();
+				if (decodedName) {
+					toolName = decodedName;
+				}
+			}
+		}
+	}
+	if (!toolCallId) return undefined;
+	if (expectedToolCallId !== undefined && toolCallId !== expectedToolCallId) {
+		return undefined;
+	}
+
+	const genericField = topFields.find((f) => f.field === 140 && f.sub && f.sub.byteLength > 0);
+	if (!genericField?.sub) {
+		return { toolCallId, ...(toolName ? { toolName } : {}) };
+	}
+	const genericInner = parseRawProtobufFields(genericField.sub);
+	const resultField = genericInner.find((f) => f.field === 2 && f.sub && f.sub.byteLength > 0);
+	if (!resultField?.sub) {
+		return { toolCallId, ...(toolName ? { toolName } : {}) };
+	}
+
+	const resultFields = parseRawProtobufFields(resultField.sub);
+	let text: string | undefined;
+	const images: ImageContent[] = [];
+	let totalImageDecodedBytes = 0;
+
+	for (const rf of resultFields) {
+		if (rf.field === 1 && rf.sub && rf.sub.byteLength > 0 && text === undefined) {
+			const bounded = decodeNativeToolTextBytesBounded(rf.sub, MAX_SQLITE_NATIVE_TOOL_TEXT_BYTES);
+			if (bounded.trim().length > 0) {
+				text = bounded;
+			}
+		} else if (
+			rf.field === 4 &&
+			rf.sub &&
+			rf.sub.byteLength > 0 &&
+			images.length < MAX_SQLITE_NATIVE_TOOL_IMAGES
+		) {
+			const mediaFields = parseRawProtobufFields(rf.sub);
+			const mimeField = mediaFields.find((m) => m.field === 1 && m.sub && m.sub.byteLength > 0);
+			const dataField = mediaFields.find((m) => m.field === 2 && m.sub && m.sub.byteLength > 0);
+			const rawBytes = dataField?.sub?.byteLength ?? 0;
+			if (
+				mimeField?.sub &&
+				dataField?.sub &&
+				rawBytes > 0 &&
+				rawBytes <= MAX_SQLITE_NATIVE_TOOL_SINGLE_IMAGE_BYTES &&
+				totalImageDecodedBytes + rawBytes <= MAX_SQLITE_NATIVE_TOOL_TOTAL_IMAGE_BYTES
+			) {
+				const mimeType = utf8Decoder.decode(mimeField.sub).trim();
+				if (VALID_IMAGE_MIME_REGEX.test(mimeType)) {
+					images.push({
+						type: "image",
+						mimeType,
+						data: Buffer.from(dataField.sub).toString("base64"),
+					});
+					totalImageDecodedBytes += rawBytes;
+				}
+			}
+		}
+	}
+
+	return {
+		toolCallId,
+		...(toolName ? { toolName } : {}),
+		...(text !== undefined ? { text } : {}),
+		...(images.length > 0 ? { images } : {}),
+	};
+}
+
+/**
+ * 按 `toolCallId` 从本地只读 SQLite 会话库补全 ACP 未回传的原生工具文本输出与图片（例如 `search_web`、`manage_task`、`read_file` 图片）。
+ * 先按索引窗口和载荷字节上限筛出候选行，再逐条精确比对 protobuf 中的 `toolCallId`（杜绝 `call_1` 与 `call_10` 子串误命中漏查），
+ * 并支持 `AbortSignal` 立即中断，失败时返回 `undefined` 不阻塞主流程。
+ */
+export async function readSqliteNativeToolResultByCallId(
+	config: BridgeConfig,
+	agySessionId: string,
+	toolCallId: string,
+	retryDelaysMsOrOptions?:
+		| readonly number[]
+		| { retryDelaysMs?: readonly number[]; signal?: AbortSignal },
+): Promise<SqliteNativeToolResult | undefined> {
+	const opts: { retryDelaysMs?: readonly number[]; signal?: AbortSignal } = Array.isArray(
+		retryDelaysMsOrOptions,
+	)
+		? { retryDelaysMs: retryDelaysMsOrOptions }
+		: ((retryDelaysMsOrOptions as
+				| { retryDelaysMs?: readonly number[]; signal?: AbortSignal }
+				| undefined) ?? {});
+	const retryDelaysMs = opts.retryDelaysMs ?? [30];
+	const signal = opts.signal;
+
+	if (!agySessionId || !toolCallId || signal?.aborted) return undefined;
+	const dbPath = path.join(resolveAgyConversationsDir(config), `${agySessionId}.db`);
+	if (!fs.existsSync(dbPath)) return undefined;
+	const sqlite = await loadNodeSqlite();
+	if (!sqlite || signal?.aborted) return undefined;
+
+	// 跨全部重试轮次共享累计读取字节预算与已检索引集合，避免重试倍增 I/O 预算且消除固定子串候选上限造成的漏查
+	let totalScannedBytes = 0;
+	const checkedCandidateIdxs = new Set<number>();
+
+	const queryOnce = (): { found?: SqliteNativeToolResult; terminalEmpty?: boolean; budgetExhausted?: boolean } => {
+		let db: import("node:sqlite").DatabaseSync | undefined;
+		let inReadTx = false;
+		try {
+			db = openSqliteWithTimeout(sqlite, dbPath, true, 300);
+			// 单一只读事务快照（BEGIN DEFERRED）：确保阶段 1 元数据与阶段 2 载荷读取看到同一一致性快照，
+			// 并结合 SQL 硬剩余预算长度约束，杜绝并发写膨胀突破 24 MiB 扫描硬上限（P1-2）。
+			db.exec("BEGIN DEFERRED");
+			inReadTx = true;
+			const candidates = db
+				.prepare(
+					`SELECT idx, payload_len FROM (
+						SELECT idx, step_type, status, length(step_payload) AS payload_len
+						FROM steps
+						ORDER BY idx DESC
+						LIMIT ?
+					)
+					WHERE step_type = 132
+						AND status = 3
+						AND payload_len IS NOT NULL
+						AND payload_len > 0
+						AND payload_len <= ?
+					ORDER BY idx DESC`,
+				)
+				.all(
+					MAX_SQLITE_NATIVE_TOOL_SCAN_STEPS,
+					MAX_SQLITE_NATIVE_TOOL_ROW_PAYLOAD_BYTES,
+				) as Array<{ idx: number; payload_len: number }>;
+
+			if (candidates.length === 0) {
+				return {};
+			}
+
+			const selectPayload = db.prepare(
+				"SELECT step_payload FROM steps WHERE idx = ? AND length(step_payload) <= ?",
+			);
+			for (const cand of candidates) {
+				if (signal?.aborted) return {};
+				if (checkedCandidateIdxs.has(cand.idx)) {
+					continue;
+				}
+				const remainingBytes = MAX_SQLITE_NATIVE_TOOL_SCAN_TOTAL_BYTES - totalScannedBytes;
+				if (cand.payload_len > remainingBytes || remainingBytes <= 0) {
+					return { budgetExhausted: true };
+				}
+				const row = selectPayload.get(cand.idx, remainingBytes) as
+					| { step_payload?: Uint8Array | null }
+					| undefined;
+				if (!row?.step_payload || row.step_payload.byteLength === 0) {
+					if (cand.payload_len > 0) {
+						return { budgetExhausted: true };
+					}
+					checkedCandidateIdxs.add(cand.idx);
+					continue;
+				}
+				checkedCandidateIdxs.add(cand.idx);
+				totalScannedBytes += Math.max(cand.payload_len, row.step_payload.byteLength);
+				const parsed = parseNativeToolStepResult(row.step_payload, toolCallId);
+				if (parsed && parsed.toolCallId === toolCallId) {
+					if (parsed.text !== undefined || (parsed.images && parsed.images.length > 0)) {
+						return {
+							found: {
+								...(parsed.text !== undefined ? { text: parsed.text } : {}),
+								...(parsed.images && parsed.images.length > 0 ? { images: parsed.images } : {}),
+							},
+						};
+					}
+					// 已精确命中对应工具步但无文本/图片，直接结束搜索不再重试
+					return { terminalEmpty: true };
+				}
+			}
+			return {};
+		} catch {
+			return {};
+		} finally {
+			if (db && inReadTx) {
+				try {
+					db.exec("ROLLBACK");
+				} catch {
+					// 忽略
+				}
+			}
+			try {
+				db?.close();
+			} catch {
+				// 忽略
+			}
+		}
+	};
+
+	const first = queryOnce();
+	if (first.found || first.terminalEmpty || first.budgetExhausted || signal?.aborted) {
+		return first.found;
+	}
+	for (const delay of retryDelaysMs) {
+		await sleepWithAbort(delay, signal);
+		if (signal?.aborted) return undefined;
+		const next = queryOnce();
+		if (next.found || next.terminalEmpty || next.budgetExhausted) {
+			return next.found;
+		}
+	}
+	return undefined;
 }
 
 /** 按精确 `stepIdx` 从历史 SQLite 会话库只读提取对应 `CHECKPOINT`（`step_type = 23`）摘要文本 */
@@ -728,8 +2090,12 @@ export async function readSqliteCheckpointSummaryAtStep(
 	try {
 		db = openSqliteWithTimeout(sqlite, dbPath, true, 500);
 		const row = db
-			.prepare("SELECT step_payload FROM steps WHERE idx = ? AND step_type = 23 AND status = 3 LIMIT 1")
-			.get(stepIdx) as { step_payload?: Uint8Array | null } | undefined;
+			.prepare(
+				"SELECT step_payload FROM steps WHERE idx = ? AND step_type = 23 AND status = 3 AND length(step_payload) <= ? LIMIT 1",
+			)
+			.get(stepIdx, MAX_SQLITE_CHECKPOINT_PAYLOAD_BYTES) as
+			| { step_payload?: Uint8Array | null }
+			| undefined;
 		if (!row?.step_payload || row.step_payload.byteLength === 0) {
 			return undefined;
 		}
@@ -1484,14 +2850,27 @@ function encodeProtobufBytesField(fieldNo: number, payload: Buffer | string): Bu
 	]);
 }
 
-/** 构造 AGY `CortexStep`（`USER_INPUT`）最小标准 Protobuf 载荷 */
-export function encodeUserInputStepPayload(text: string): Buffer {
-	// CortexStepUserInput: field 2 = user_response, field 3 = items (TextOrScopeItem { field 1 = text })
-	const textItem = encodeProtobufBytesField(1, text);
-	const userInput = Buffer.concat([
-		encodeProtobufBytesField(2, text),
-		encodeProtobufBytesField(3, textItem),
-	]);
+/** 构造 AGY `CortexStep`（`USER_INPUT`）最小标准 Protobuf 载荷（支持可选内联图片媒体 `f19.f9`） */
+export function encodeUserInputStepPayload(
+	text: string,
+	images?: readonly { mimeType: string; bytes: Buffer | Uint8Array }[],
+): Buffer {
+	// CortexStepUserInput: field 2 = user_response, field 3 = items (TextOrScopeItem { field 1 = text }), field 9 = media { field 1 = mime, field 2 = data }
+	const innerParts: Buffer[] = [];
+	if (text.length > 0) {
+		const textItem = encodeProtobufBytesField(1, text);
+		innerParts.push(encodeProtobufBytesField(2, text), encodeProtobufBytesField(3, textItem));
+	}
+	if (images && images.length > 0) {
+		for (const img of images) {
+			const media = Buffer.concat([
+				encodeProtobufBytesField(1, img.mimeType),
+				encodeProtobufBytesField(2, Buffer.from(img.bytes)),
+			]);
+			innerParts.push(encodeProtobufBytesField(9, media));
+		}
+	}
+	const userInput = Buffer.concat(innerParts);
 	return Buffer.concat([
 		encodeProtobufVarintField(1, CORTEX_STEP_TYPE_USER_INPUT),
 		encodeProtobufVarintField(4, CORTEX_STEP_STATUS_DONE),
@@ -1499,13 +2878,30 @@ export function encodeUserInputStepPayload(text: string): Buffer {
 	]);
 }
 
-/** 构造 AGY `CortexStep`（`PLANNER_RESPONSE`）最小标准 Protobuf 载荷 */
-export function encodePlannerResponseStepPayload(text: string): Buffer {
-	// CortexStepPlannerResponse: field 1 = response, field 8 = modified_response
-	const plannerResponse = Buffer.concat([
-		encodeProtobufBytesField(1, text),
-		encodeProtobufBytesField(8, text),
-	]);
+/** 构造 AGY `CortexStep`（`PLANNER_RESPONSE`）最小标准 Protobuf 载荷（`f20.f3 = thinking`、`f20.f7 = repeated ToolCall`） */
+export function encodePlannerResponseStepPayload(
+	text: string,
+	options?: { toolCallId?: string; toolName?: string; thinking?: string },
+): Buffer {
+	// CortexStepPlannerResponse: field 1 = response, field 3 = thinking, field 7 = repeated ToolCall, field 8 = modified_response
+	const innerParts: Buffer[] = [];
+	if (text.length > 0) {
+		innerParts.push(encodeProtobufBytesField(1, text), encodeProtobufBytesField(8, text));
+	}
+	if (options?.thinking && options.thinking.length > 0) {
+		innerParts.push(encodeProtobufBytesField(3, options.thinking));
+	}
+	if (options?.toolCallId || options?.toolName) {
+		const tcParts: Buffer[] = [];
+		if (options.toolCallId) {
+			tcParts.push(encodeProtobufBytesField(1, options.toolCallId));
+		}
+		if (options.toolName) {
+			tcParts.push(encodeProtobufBytesField(2, options.toolName));
+		}
+		innerParts.push(encodeProtobufBytesField(7, Buffer.concat(tcParts)));
+	}
+	const plannerResponse = Buffer.concat(innerParts);
 	return Buffer.concat([
 		encodeProtobufVarintField(1, CORTEX_STEP_TYPE_PLANNER_RESPONSE),
 		encodeProtobufVarintField(4, CORTEX_STEP_STATUS_DONE),
@@ -1755,6 +3151,12 @@ export async function cloneTemplateSqliteConversationWithPreload(
 		} catch {
 			// 忽略
 		}
+		try {
+			dstDb?.close();
+		} catch {
+			// 忽略
+		}
+		dstDb = undefined;
 		cleanupDbFilesSafe(targetDbPath);
 		return undefined;
 	} finally {
@@ -1884,6 +3286,12 @@ export async function createPreloadedSqliteConversation(
 		} catch {
 			// 忽略
 		}
+		try {
+			db?.close();
+		} catch {
+			// 忽略
+		}
+		db = undefined;
 		cleanupDbFilesSafe(dbPath);
 		return undefined;
 	} finally {

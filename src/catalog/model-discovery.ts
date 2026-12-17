@@ -1,4 +1,6 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import * as path from "node:path";
 import type { ThinkingLevel, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import {
@@ -185,23 +187,92 @@ export function resolveBuiltinModelCost(
 	return cloneModelCost(ZERO_MODEL_COST);
 }
 
+export interface ObservedCheckpointCeilingRecord {
+	ceiling: number;
+	updatedAt: number;
+}
+
 export interface DiscoveredCatalogSnapshot {
 	version: 1;
 	updatedAt: number;
+	/** 写入该快照时对应的外部认证元数据指纹（仅 stat 元数据，不含任何凭据） */
+	authFingerprint?: string;
 	tier?: AcpTierInfo;
 	models: ChatModelConfig[];
 	modelEfforts: Record<string, EffortSuffix[]>;
+	/** 可选：运行期从 usage_update.size 观测到的模型真实容量 */
+	observedWindows?: Record<string, number>;
+	/** 可选：运行期从原生 Checkpointer (step_type=23) 学习到的模型有效压缩水位（带 7 天自动过期） */
+	observedCheckpointCeilings?: Record<string, ObservedCheckpointCeilingRecord>;
 }
 
-/** 运行时从 usage_update.size 观测到的后端容量，可能大于原生 Checkpointer 水位。 */
-const runtimeObservedWindows = new Map<string, number>();
+/** 持久化的学习 Checkpointer 水位默认 7 天后自动过期重探，避免服务端调高窗口后被永久锁死在旧阈值 */
+export const OBSERVED_CHECKPOINT_CEILING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** 允许的最大正向时钟偏差（5 分钟），拒绝明显超前于当前时间的异常时间戳以防永久不过期 */
+const MAX_OBSERVED_CEILING_FUTURE_SKEW_MS = 5 * 60 * 1000;
 
-/** 运行时在本地 SQLite 观测到原生 Checkpointer（step_type=23）触发时的实际水位上限（按裸模型 ID 归一） */
-const runtimeObservedCheckpointCeilings = new Map<string, number>();
+interface ObservedAccountLimitsBucket {
+	/** 运行时从 usage_update.size 观测到的后端容量，可能大于原生 Checkpointer 水位。 */
+	windows: Map<string, number>;
+	/** 运行时在本地 SQLite 观测到原生 Checkpointer（step_type=23）触发时的实际水位上限（按裸模型 ID 归一） */
+	ceilings: Map<string, ObservedCheckpointCeilingRecord>;
+}
+
+const DEFAULT_OBSERVED_ACCOUNT_BUCKET = "__default__";
+
+/** 按账号认证指纹分桶存储运行期观测窗口与 Checkpointer 水位，杜绝旧账号迟到响应污染新账号内存 */
+const observedLimitsByAccount = new Map<string, ObservedAccountLimitsBucket>();
+
+/** 当前进程活跃账号指纹（缺省调用 getObserved* 时读取该账号桶，外部账号切换时自动切换指向） */
+let activeObservedAuthFingerprint: string | undefined;
+
+function resolveObservedBucketKey(authFingerprint?: string): string {
+	return authFingerprint || activeObservedAuthFingerprint || DEFAULT_OBSERVED_ACCOUNT_BUCKET;
+}
+
+function getOrCreateObservedBucket(bucketKey: string): ObservedAccountLimitsBucket {
+	let bucket = observedLimitsByAccount.get(bucketKey);
+	if (!bucket) {
+		bucket = { windows: new Map(), ceilings: new Map() };
+		observedLimitsByAccount.set(bucketKey, bucket);
+	}
+	return bucket;
+}
+
+/** 显式切换当前进程活跃账号作用域（仅改变默认读取桶，不抹除未结束的旧账号桶隔离） */
+export function setActiveObservedAuthFingerprint(authFingerprint: string | undefined): void {
+	activeObservedAuthFingerprint = authFingerprint;
+}
+
+/** 重置进程内观测窗口与 Checkpointer 水位缓存（传入 authFingerprint 时仅清理该账号桶，否则全部清空） */
+export function clearObservedModelLimits(authFingerprint?: string): void {
+	if (authFingerprint) {
+		observedLimitsByAccount.delete(authFingerprint);
+		return;
+	}
+	observedLimitsByAccount.clear();
+	activeObservedAuthFingerprint = undefined;
+}
 
 function normalizeCheckpointCeilingModelKey(modelId: string): string {
 	const lower = modelId.trim().toLowerCase();
 	return splitEffortSuffix(lower)?.baseId ?? lower;
+}
+
+function isFreshObservedCeilingRecord(
+	record: ObservedCheckpointCeilingRecord | undefined,
+	now = Date.now(),
+): record is ObservedCheckpointCeilingRecord {
+	return Boolean(
+		record &&
+			typeof record.ceiling === "number" &&
+			Number.isFinite(record.ceiling) &&
+			record.ceiling >= 32_000 &&
+			typeof record.updatedAt === "number" &&
+			Number.isFinite(record.updatedAt) &&
+			record.updatedAt <= now + MAX_OBSERVED_CEILING_FUTURE_SKEW_MS &&
+			now - record.updatedAt <= OBSERVED_CHECKPOINT_CEILING_TTL_MS,
+	);
 }
 
 export function normalizeReportedContextWindow(size: number | undefined): number | undefined {
@@ -211,44 +282,89 @@ export function normalizeReportedContextWindow(size: number | undefined): number
 	return Math.floor(size);
 }
 
-export function recordObservedContextWindow(modelId: string, size: number | undefined): boolean {
+export function recordObservedContextWindow(
+	modelId: string,
+	size: number | undefined,
+	authFingerprint?: string,
+): boolean {
 	const window = normalizeReportedContextWindow(size);
-	if (window === undefined || runtimeObservedWindows.get(modelId) === window) {
+	if (window === undefined) {
 		return false;
 	}
-	runtimeObservedWindows.set(modelId, window);
+	if (authFingerprint && activeObservedAuthFingerprint === undefined) {
+		activeObservedAuthFingerprint = authFingerprint;
+	}
+	const bucket = getOrCreateObservedBucket(resolveObservedBucketKey(authFingerprint));
+	if (bucket.windows.get(modelId) === window) {
+		return false;
+	}
+	bucket.windows.set(modelId, window);
 	return true;
 }
 
-export function getObservedContextWindow(modelId: string): number | undefined {
-	return runtimeObservedWindows.get(modelId);
+export function getObservedContextWindow(
+	modelId: string,
+	authFingerprint?: string,
+): number | undefined {
+	const bucket = observedLimitsByAccount.get(resolveObservedBucketKey(authFingerprint));
+	return bucket?.windows.get(modelId);
 }
 
 /**
- * 记录运行期间实测到的后端原生 Checkpointer 触发水位，供尚未纳入静态表的模型动态收窄有效窗口，
- * 避免未来新增或调整阈值的模型反复触发后端压缩。
+ * 记录运行期间实测到的后端原生 Checkpointer 触发水位，供尚未纳入静态表的模型或低水位变体动态收窄有效窗口，
+ * 避免模型反复撞线触发后端压缩。按账号指纹分桶存储，防止跨账号串台污染。
  */
 export function recordObservedCheckpointCeiling(
 	modelId: string,
 	observedCeiling: number | undefined,
+	updatedAt = Date.now(),
+	authFingerprint?: string,
 ): boolean {
-	if (typeof observedCeiling !== "number" || !Number.isFinite(observedCeiling) || observedCeiling < 32_000) {
+	if (
+		typeof observedCeiling !== "number" ||
+		!Number.isFinite(observedCeiling) ||
+		observedCeiling < 32_000 ||
+		typeof updatedAt !== "number" ||
+		!Number.isFinite(updatedAt) ||
+		updatedAt > Date.now() + MAX_OBSERVED_CEILING_FUTURE_SKEW_MS
+	) {
 		return false;
 	}
 	const key = normalizeCheckpointCeilingModelKey(modelId);
 	if (!key) return false;
+	if (authFingerprint && activeObservedAuthFingerprint === undefined) {
+		activeObservedAuthFingerprint = authFingerprint;
+	}
+	const bucket = getOrCreateObservedBucket(resolveObservedBucketKey(authFingerprint));
 	const normalized = Math.floor(observedCeiling);
-	const prev = runtimeObservedCheckpointCeilings.get(key);
-	const next = prev !== undefined ? Math.min(prev, normalized) : normalized;
-	if (prev === next) {
+	const prev = bucket.ceilings.get(key);
+	const validPrev = isFreshObservedCeilingRecord(prev) ? prev : undefined;
+	const nextCeiling = validPrev !== undefined ? Math.min(validPrev.ceiling, normalized) : normalized;
+	const nextUpdatedAt = validPrev !== undefined ? Math.max(validPrev.updatedAt, updatedAt) : updatedAt;
+	if (validPrev && validPrev.ceiling === nextCeiling) {
+		// 即使水位未进一步收窄，也续期时间戳避免近期仍有效的学习结果过期
+		if (nextUpdatedAt > validPrev.updatedAt) {
+			bucket.ceilings.set(key, { ceiling: nextCeiling, updatedAt: nextUpdatedAt });
+		}
 		return false;
 	}
-	runtimeObservedCheckpointCeilings.set(key, next);
+	bucket.ceilings.set(key, { ceiling: nextCeiling, updatedAt: nextUpdatedAt });
 	return true;
 }
 
-export function getObservedCheckpointCeiling(modelId: string): number | undefined {
-	return runtimeObservedCheckpointCeilings.get(normalizeCheckpointCeilingModelKey(modelId));
+export function getObservedCheckpointCeiling(
+	modelId: string,
+	authFingerprint?: string,
+): number | undefined {
+	const key = normalizeCheckpointCeilingModelKey(modelId);
+	const bucket = observedLimitsByAccount.get(resolveObservedBucketKey(authFingerprint));
+	if (!bucket) return undefined;
+	const record = bucket.ceilings.get(key);
+	if (!isFreshObservedCeilingRecord(record)) {
+		if (record) bucket.ceilings.delete(key);
+		return undefined;
+	}
+	return record.ceiling;
 }
 
 /**
@@ -260,6 +376,7 @@ export function learnObservedCheckpointCeiling(
 	triggerPromptTokens: number | undefined,
 	currentEffectiveWindow: number,
 	isAuthoritativeMetadata = true,
+	authFingerprint?: string,
 ): number | undefined {
 	if (
 		typeof triggerPromptTokens !== "number" ||
@@ -276,20 +393,15 @@ export function learnObservedCheckpointCeiling(
 	if (quantized >= currentEffectiveWindow) {
 		return undefined;
 	}
-	recordObservedCheckpointCeiling(modelId, quantized);
-	return getObservedCheckpointCeiling(modelId);
+	recordObservedCheckpointCeiling(modelId, quantized, Date.now(), authFingerprint);
+	return getObservedCheckpointCeiling(modelId, authFingerprint);
 }
 
 /**
- * 以已核实的 AGY 原生 Checkpointer 水位规划回放和 Pi 自动压缩：
- * - Gemini 4 全系（Neon / Carbon / Hydrogen / Argon 及后续同代模型）与 Orchestrator：512,000；
- * - Gemini 3.8 Flash：256,000；
- * - Gemini 2.5 Flash：128,000；
- * - Claude Opus/Sonnet 5.5（默认 claude-1m_840k 变体）：840,000；
- * - GPT-OSS 120B：80,000；
- * 同时叠加运行时观测到的更低 Checkpointer 触发水位，避免单步与重建反复撞线。
+ * 仅按已核实的 AGY 官方静态 Checkpointer 水位计算基准有效窗口（不叠加动态学习水位）。
+ * 用于持久化到磁盘缓存的基准容量，确保 7 天 TTL 过期后能准确恢复至官方基准窗口而不被锁死。
  */
-export function resolveAgyContextWindow(modelId: string, capacity: number): number {
+export function resolveAgyBaseContextWindow(modelId: string, capacity: number): number {
 	const baseId = normalizeCheckpointCeilingModelKey(modelId);
 	let effective = capacity;
 
@@ -304,33 +416,130 @@ export function resolveAgyContextWindow(modelId: string, capacity: number): numb
 	} else if (baseId.includes("gpt-oss")) {
 		effective = Math.min(effective, 80_000);
 	}
+	return effective;
+}
 
-	const observedCeiling = runtimeObservedCheckpointCeilings.get(baseId);
+/**
+ * 以已核实的 AGY 原生 Checkpointer 水位规划回放和 Pi 自动压缩：
+ * - Gemini 4 全系（Neon / Carbon / Hydrogen / Argon 及后续同代模型）与 Orchestrator：512,000；
+ * - Gemini 3.8 Flash：256,000；
+ * - Gemini 2.5 Flash：128,000；
+ * - Claude Opus/Sonnet 5.5（默认 claude-1m_840k 变体）：840,000；
+ * - GPT-OSS 120B：80,000；
+ * 同时叠加同一账号下运行时观测到的更低 Checkpointer 触发水位，避免单步与重建反复撞线。
+ */
+export function resolveAgyContextWindow(
+	modelId: string,
+	capacity: number,
+	authFingerprint?: string,
+): number {
+	const baseId = normalizeCheckpointCeilingModelKey(modelId);
+	let effective = resolveAgyBaseContextWindow(modelId, capacity);
+
+	const observedCeiling = getObservedCheckpointCeiling(baseId, authFingerprint);
 	if (observedCeiling !== undefined) {
 		effective = Math.min(effective, observedCeiling);
 	}
 	return effective;
 }
 
-/** 按模型家族推断默认上下文窗口与最大输出 Token 规格 */
-export function inferModelSpecs(modelId: string): {
+interface ModelBaseSymbolMeta {
+	baseWindow: number;
+	expectedWindow: number;
+	fromCatalog: boolean;
+}
+
+export interface RegisteredModelBaseMetadata {
+	baseWindow: number;
+	fromCatalog: boolean;
+}
+
+/** 随对象浅拷贝（`{ ...model }` / `Object.assign`）自动传播的目录来源与基准窗口符号，零序列化污染且绝不误判外部人工覆写窗口 */
+const MODEL_BASE_CONTEXT_WINDOW_SYMBOL = Symbol("pi.antigravity.modelBaseContextWindow");
+
+/** 保存每个运行时模型对象的未降窗基准容量与来源标记（避免从已降窗缓存创建的模型对象在 7 天 TTL 过期后永久卡死低水位，同时绝不抬高自定义模型） */
+const modelUnnarrowedBaseWindows = new WeakMap<object, RegisteredModelBaseMetadata>();
+
+export function registerModelBaseContextWindow(
+	model: object,
+	baseWindow: number,
+	expectedWindow?: number,
+	options?: { fromCatalog?: boolean },
+): void {
+	const normalized = normalizeReportedContextWindow(baseWindow);
+	if (normalized !== undefined) {
+		const prev = modelUnnarrowedBaseWindows.get(model);
+		const fromCatalog = options?.fromCatalog ?? prev?.fromCatalog ?? false;
+		modelUnnarrowedBaseWindows.set(model, { baseWindow: normalized, fromCatalog });
+		const normalizedExpected =
+			typeof expectedWindow === "number" && Number.isFinite(expectedWindow) && expectedWindow > 0
+				? Math.floor(expectedWindow)
+				: normalized;
+		if (fromCatalog || normalizedExpected < normalized) {
+			(model as Record<symbol, ModelBaseSymbolMeta>)[MODEL_BASE_CONTEXT_WINDOW_SYMBOL] = {
+				baseWindow: normalized,
+				expectedWindow: normalizedExpected,
+				fromCatalog,
+			};
+		} else if (MODEL_BASE_CONTEXT_WINDOW_SYMBOL in model) {
+			delete (model as Record<symbol, ModelBaseSymbolMeta | undefined>)[
+				MODEL_BASE_CONTEXT_WINDOW_SYMBOL
+			];
+		}
+	}
+}
+
+export function getRegisteredModelBaseMetadata(
+	model: object,
+): RegisteredModelBaseMetadata | undefined {
+	const direct = modelUnnarrowedBaseWindows.get(model);
+	if (direct !== undefined) {
+		return direct;
+	}
+	const meta = (model as Record<symbol, ModelBaseSymbolMeta | undefined>)[
+		MODEL_BASE_CONTEXT_WINDOW_SYMBOL
+	];
+	const currentWindow = (model as { contextWindow?: unknown }).contextWindow;
+	// 仅当对象保留原始来源符号且其 contextWindow 未被外部人工覆写为自定义容量时，才还原基准并晋升写入 WeakMap（防止二次降窗后失配，P1-14）
+	if (
+		meta &&
+		typeof currentWindow === "number" &&
+		Number.isFinite(currentWindow) &&
+		Math.floor(currentWindow) === meta.expectedWindow &&
+		meta.baseWindow >= meta.expectedWindow
+	) {
+		const promoted: RegisteredModelBaseMetadata = {
+			baseWindow: meta.baseWindow,
+			fromCatalog: Boolean(meta.fromCatalog),
+		};
+		modelUnnarrowedBaseWindows.set(model, promoted);
+		return promoted;
+	}
+	return undefined;
+}
+
+export function getRegisteredModelBaseContextWindow(model: object): number | undefined {
+	return getRegisteredModelBaseMetadata(model)?.baseWindow;
+}
+
+/** 按模型家族推断纯官方静态规格（绝不混入任何账号的运行期实测容量或动态学习水位，专用于磁盘基准容量持久化） */
+function inferModelOfficialBaseSpecs(modelId: string): {
 	contextWindow: number;
 	maxTokens: number;
 	supportsImage: boolean;
 } {
-	const observed = runtimeObservedWindows.get(modelId);
 	const lower = modelId.toLowerCase();
 
 	if (lower.includes("gpt-oss")) {
 		return {
-			contextWindow: resolveAgyContextWindow(modelId, observed ?? 131_072),
+			contextWindow: resolveAgyBaseContextWindow(modelId, 131_072),
 			maxTokens: 16_384,
 			supportsImage: false,
 		};
 	}
 	if (lower.includes("claude-")) {
 		return {
-			contextWindow: resolveAgyContextWindow(modelId, observed ?? 1_000_000),
+			contextWindow: resolveAgyBaseContextWindow(modelId, 1_000_000),
 			maxTokens: 64_000,
 			supportsImage: true,
 		};
@@ -341,15 +550,41 @@ export function inferModelSpecs(modelId: string): {
 		lower.includes("orchestrator")
 	) {
 		return {
-			contextWindow: resolveAgyContextWindow(modelId, observed ?? 1_048_576),
+			contextWindow: resolveAgyBaseContextWindow(modelId, 1_048_576),
 			maxTokens: 65_536,
 			supportsImage: true,
 		};
 	}
 	return {
-		contextWindow: resolveAgyContextWindow(modelId, observed ?? 256_000),
+		contextWindow: resolveAgyBaseContextWindow(modelId, 256_000),
 		maxTokens: 32_768,
 		supportsImage: true,
+	};
+}
+
+/** 返回指定模型 ID 的纯官方静态基准上下文窗口（不含任何运行期观测或学习水位） */
+export function inferOfficialModelBaseContextWindow(modelId: string): number {
+	return inferModelOfficialBaseSpecs(modelId).contextWindow;
+}
+
+/** 按模型家族推断默认上下文窗口与最大输出 Token 规格（可叠加当前账号观测容量与学习水位） */
+export function inferModelSpecs(
+	modelId: string,
+	authFingerprint?: string,
+): {
+	contextWindow: number;
+	maxTokens: number;
+	supportsImage: boolean;
+} {
+	const official = inferModelOfficialBaseSpecs(modelId);
+	const observed = getObservedContextWindow(modelId, authFingerprint);
+	return {
+		...official,
+		contextWindow: resolveAgyContextWindow(
+			modelId,
+			observed ?? official.contextWindow,
+			authFingerprint,
+		),
 	};
 }
 
@@ -391,9 +626,10 @@ function makeChatModelConfig(
 	name: string,
 	efforts: EffortSuffix[],
 ): ChatModelConfig {
+	const official = inferModelOfficialBaseSpecs(id);
 	const specs = inferModelSpecs(id);
 	const hasReasoning = efforts.length > 0;
-	return {
+	const cfg: ChatModelConfig = {
 		type: "chat",
 		id,
 		name,
@@ -406,6 +642,10 @@ function makeChatModelConfig(
 		contextWindow: specs.contextWindow,
 		maxTokens: specs.maxTokens,
 	};
+	registerModelBaseContextWindow(cfg, official.contextWindow, specs.contextWindow, {
+		fromCatalog: true,
+	});
+	return cfg;
 }
 
 /**
@@ -529,19 +769,678 @@ export function getSeedModels(): ChatModelConfig[] {
 	];
 }
 
-/** 读取磁盘缓存的模型探测快照 */
-export function readCachedCatalog(env: NodeJS.ProcessEnv = process.env): DiscoveredCatalogSnapshot | undefined {
+function hydrateObservedLimitsFromDisk(
+	raw: DiscoveredCatalogSnapshot,
+	now = Date.now(),
+	expectedAuthFingerprint?: string,
+	preferDiskWindows = false,
+): void {
+	if (expectedAuthFingerprint && raw.authFingerprint !== expectedAuthFingerprint) {
+		// 磁盘快照缺失指纹或属于不同账号：绝不水合无法证明同账号归属的观测窗口与学习水位
+		return;
+	}
+	const targetAuthFp = expectedAuthFingerprint ?? raw.authFingerprint;
+	const bucket = getOrCreateObservedBucket(resolveObservedBucketKey(targetAuthFp));
+	if (raw.observedWindows && typeof raw.observedWindows === "object") {
+		for (const [modelId, size] of Object.entries(raw.observedWindows)) {
+			const normalized = normalizeReportedContextWindow(size);
+			if (normalized !== undefined && (preferDiskWindows || !bucket.windows.has(modelId))) {
+				bucket.windows.set(modelId, normalized);
+			}
+		}
+	}
+	if (raw.observedCheckpointCeilings && typeof raw.observedCheckpointCeilings === "object") {
+		for (const [modelId, entry] of Object.entries(raw.observedCheckpointCeilings)) {
+			if (typeof entry === "number") {
+				const ts = raw.updatedAt ?? now;
+				if (isFreshObservedCeilingRecord({ ceiling: entry, updatedAt: ts }, now)) {
+					recordObservedCheckpointCeiling(modelId, entry, ts, targetAuthFp);
+				}
+			} else if (entry && typeof entry === "object" && isFreshObservedCeilingRecord(entry, now)) {
+				recordObservedCheckpointCeiling(modelId, entry.ceiling, entry.updatedAt, targetAuthFp);
+			}
+		}
+	}
+}
+
+function collectPersistableObservedLimits(
+	models: readonly ChatModelConfig[],
+	authFingerprint?: string,
+	now = Date.now(),
+): {
+	observedWindows?: Record<string, number>;
+	observedCheckpointCeilings?: Record<string, ObservedCheckpointCeilingRecord>;
+} {
+	const bucket = observedLimitsByAccount.get(resolveObservedBucketKey(authFingerprint));
+	if (!bucket) {
+		return {};
+	}
+	const modelKeys = new Set<string>();
+	for (const m of models) {
+		modelKeys.add(m.id);
+		modelKeys.add(normalizeCheckpointCeilingModelKey(m.id));
+	}
+
+	const observedWindows: Record<string, number> = {};
+	for (const [id, win] of bucket.windows.entries()) {
+		if (modelKeys.has(id) || modelKeys.has(normalizeCheckpointCeilingModelKey(id))) {
+			observedWindows[id] = win;
+		}
+	}
+
+	const observedCheckpointCeilings: Record<string, ObservedCheckpointCeilingRecord> = {};
+	for (const [baseId, rec] of bucket.ceilings.entries()) {
+		if (!isFreshObservedCeilingRecord(rec, now)) {
+			bucket.ceilings.delete(baseId);
+			continue;
+		}
+		if (modelKeys.has(baseId)) {
+			observedCheckpointCeilings[baseId] = { ceiling: rec.ceiling, updatedAt: rec.updatedAt };
+		}
+	}
+
+	return {
+		...(Object.keys(observedWindows).length > 0 ? { observedWindows } : {}),
+		...(Object.keys(observedCheckpointCeilings).length > 0
+			? { observedCheckpointCeilings }
+			: {}),
+	};
+}
+
+function stripObservedLimitsForDiskModels(models: readonly ChatModelConfig[]): ChatModelConfig[] {
+	return models.map((m) => {
+		// 磁盘 models[].contextWindow 始终保存纯官方静态基准，绝不混入任何账号的运行期实测容量或动态学习水位
+		const official = inferModelOfficialBaseSpecs(m.id);
+		return {
+			...m,
+			contextWindow: official.contextWindow,
+		};
+	});
+}
+
+function calibrateModelsForAccount(
+	models: readonly ChatModelConfig[],
+	authFingerprint?: string,
+): ChatModelConfig[] {
+	return models.map((m) => {
+		const unlearnedBase = m.contextWindow;
+		const calibrated: ChatModelConfig = {
+			...m,
+			cost: hasNonZeroModelCost(m.cost) ? m.cost : resolveBuiltinModelCost(m.id, m.name),
+			contextWindow: resolveAgyContextWindow(
+				m.id,
+				getObservedContextWindow(m.id, authFingerprint) ?? unlearnedBase,
+				authFingerprint,
+			),
+		};
+		registerModelBaseContextWindow(calibrated, unlearnedBase, calibrated.contextWindow, {
+			fromCatalog: true,
+		});
+		return calibrated;
+	});
+}
+
+function sleepSyncBrief(ms: number): void {
+	try {
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+	} catch {
+		// 环境不支持 SharedArrayBuffer 时忽略重试等待
+	}
+}
+
+const CATALOG_LOCK_STALE_MS = 5_000;
+/** 持锁提交安全租约上限（仅用于无 node:sqlite 的降级目录锁路径） */
+const CATALOG_LOCK_COMMIT_LEASE_MS = CATALOG_LOCK_STALE_MS - 1_000;
+const CATALOG_SQLITE_LOCK_BUSY_TIMEOUT_MS = 600;
+const activeCatalogTxLockPaths = new Set<string>();
+const nodeRequireForSqlite = createRequire(import.meta.url);
+type NodeSqliteSyncModule = typeof import("node:sqlite");
+let cachedNodeSqliteSync: NodeSqliteSyncModule | null | undefined;
+
+function loadNodeSqliteSync(): NodeSqliteSyncModule | undefined {
+	if (cachedNodeSqliteSync !== undefined) {
+		return cachedNodeSqliteSync ?? undefined;
+	}
+	try {
+		cachedNodeSqliteSync = nodeRequireForSqlite("node:sqlite") as typeof import("node:sqlite");
+		return cachedNodeSqliteSync;
+	} catch {
+		cachedNodeSqliteSync = null;
+		return undefined;
+	}
+}
+
+/**
+ * 检查并兼容处理历史旧版进程可能遗留的 `${cachePath}.lock`（普通文件或目录锁）：
+ * - 若存在未过期的活跃外部锁（或目录锁中存在任意活跃令牌），保守返回 `false` 退让；
+ * - 若为已过期旧普通文件锁，仅用 POSIX `unlinkSync`（对目录原子失败返回 EISDIR/EPERM，绝不破坏已易主的新目录锁）；
+ * - 若为已过期旧目录锁，仅删除过期令牌后由 `rmdirSync` 原子检验空目录清理。
+ */
+function ensureNoActiveLegacyLock(lockPath: string): boolean {
+	if (!fs.existsSync(lockPath)) {
+		return true;
+	}
+	try {
+		const st = fs.lstatSync(lockPath);
+		const now = Date.now();
+		if (st.isDirectory()) {
+			if (now - st.mtimeMs <= CATALOG_LOCK_STALE_MS) {
+				return false;
+			}
+			const entries = fs.readdirSync(lockPath);
+			let hasFreshToken = false;
+			for (const entry of entries) {
+				const entryPath = path.join(lockPath, entry);
+				try {
+					const est = fs.lstatSync(entryPath);
+					if (est.isFile() && now - est.mtimeMs > CATALOG_LOCK_STALE_MS) {
+						fs.unlinkSync(entryPath);
+					} else {
+						hasFreshToken = true;
+					}
+				} catch {
+					// 忽略并发清理
+				}
+			}
+			if (hasFreshToken) {
+				return false;
+			}
+			try {
+				fs.rmdirSync(lockPath);
+				return true;
+			} catch {
+				return false;
+			}
+		}
+		if (st.isFile()) {
+			if (now - st.mtimeMs <= CATALOG_LOCK_STALE_MS) {
+				return false;
+			}
+			try {
+				const stCheck = fs.lstatSync(lockPath);
+				if (stCheck.isFile() && Date.now() - stCheck.mtimeMs > CATALOG_LOCK_STALE_MS) {
+					fs.unlinkSync(lockPath);
+					return true;
+				}
+				return false;
+			} catch {
+				return !fs.existsSync(lockPath);
+			}
+		}
+		return false;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+	}
+}
+
+function withCatalogDirectoryFallbackLockSync<T>(
+	cachePath: string,
+	fn: (stillOwnsLock: () => boolean) => T,
+	fallbackValue: T,
+): T {
+	const dir = path.dirname(cachePath);
+	const lockPath = `${cachePath}.lock`;
+	const tokenFileName = `owner-${process.pid}-${Date.now()}-${crypto.randomUUID()}`;
+	const tokenPath = path.join(lockPath, tokenFileName);
+	let acquired = false;
+	let acquiredAt = 0;
+	for (let attempt = 0; attempt < 5; attempt++) {
+		const stagingDir = path.join(dir, `.${path.basename(lockPath)}.stage.${tokenFileName}`);
+		try {
+			fs.mkdirSync(stagingDir);
+			fs.writeFileSync(path.join(stagingDir, tokenFileName), tokenFileName, "utf8");
+		} catch {
+			cleanupStagingLockDir(stagingDir, tokenFileName);
+			return fallbackValue;
+		}
+		try {
+			fs.renameSync(stagingDir, lockPath);
+			acquired = true;
+			acquiredAt = Date.now();
+			break;
+		} catch (err) {
+			cleanupStagingLockDir(stagingDir, tokenFileName);
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			const lockExists = fs.existsSync(lockPath);
+			const isContention =
+				code === "ENOTEMPTY" ||
+				code === "EEXIST" ||
+				((code === "EPERM" || code === "EACCES" || code === "ENOTDIR" || code === "EISDIR") &&
+					lockExists);
+			if (!isContention) {
+				return fallbackValue;
+			}
+			if (ensureNoActiveLegacyLock(lockPath)) {
+				continue;
+			}
+			if (attempt < 4) {
+				sleepSyncBrief(15 * (attempt + 1));
+			}
+		}
+	}
+	if (!acquired) {
+		return fallbackValue;
+	}
+	const stillOwnsLock = (): boolean => {
+		const now = Date.now();
+		if (now - acquiredAt >= CATALOG_LOCK_COMMIT_LEASE_MS) {
+			return false;
+		}
+		try {
+			const dirSt = fs.lstatSync(lockPath);
+			if (!dirSt.isDirectory() || now - dirSt.mtimeMs >= CATALOG_LOCK_COMMIT_LEASE_MS) {
+				return false;
+			}
+			const tokSt = fs.lstatSync(tokenPath);
+			return tokSt.isFile() && now - tokSt.mtimeMs < CATALOG_LOCK_COMMIT_LEASE_MS;
+		} catch {
+			return false;
+		}
+	};
+	try {
+		return fn(stillOwnsLock);
+	} finally {
+		try {
+			fs.unlinkSync(tokenPath);
+		} catch {
+			// 忽略
+		}
+		try {
+			fs.rmdirSync(lockPath);
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+function cleanupStagingLockDir(stagingDir: string, tokenFileName: string): void {
+	try {
+		fs.unlinkSync(path.join(stagingDir, tokenFileName));
+	} catch {
+		// 忽略
+	}
+	try {
+		fs.rmdirSync(stagingDir);
+	} catch {
+		// 忽略
+	}
+}
+
+function buildCatalogFileSignature(st: fs.Stats, rawBytes: Buffer): string {
+	const hash = crypto.createHash("sha256").update(rawBytes).digest("hex");
+	return `exists:${st.ino}:${st.size}:${Math.trunc(st.mtimeMs)}:${hash}`;
+}
+
+function readCatalogWithSignature(
+	cachePath: string,
+): { rawText?: string; signature: string } {
+	try {
+		const rawBytes = fs.readFileSync(cachePath);
+		const st = fs.lstatSync(cachePath);
+		return {
+			rawText: rawBytes.toString("utf8"),
+			signature: buildCatalogFileSignature(st, rawBytes),
+		};
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ENOENT") {
+			return { signature: "missing" };
+		}
+		return { signature: `err:${code ?? "unknown"}` };
+	}
+}
+
+function captureCatalogFileSignature(cachePath: string): string {
+	return readCatalogWithSignature(cachePath).signature;
+}
+
+function isSqliteCorruptOrNotDbError(err: unknown): boolean {
+	if (!err || typeof err !== "object") return false;
+	const rec = err as { code?: unknown; errstr?: unknown; message?: unknown };
+	const combined = `${String(rec.code ?? "")} ${String(rec.errstr ?? "")} ${String(rec.message ?? "")}`.toLowerCase();
+	return (
+		combined.includes("sqlite_notadb") ||
+		combined.includes("sqlite_corrupt") ||
+		combined.includes("file is not a database") ||
+		combined.includes("database disk image is malformed") ||
+		combined.includes("not a database")
+	);
+}
+
+function canonicalizeCatalogTxLockKey(dir: string, cachePath: string): string {
+	let canonicalDir = path.resolve(dir);
+	try {
+		canonicalDir = fs.realpathSync(dir);
+	} catch {
+		// 目录尚未解析或符号链接不可达时回退规范化绝对路径
+	}
+	return path.join(canonicalDir, `.${path.basename(cachePath)}.tx.db`);
+}
+
+interface CatalogTxFileStatFingerprint {
+	dev: number;
+	ino: number;
+	size: number;
+	mtimeMs: number;
+	ctimeMs: number;
+}
+
+function captureTxFileStatFingerprint(txDbPath: string): CatalogTxFileStatFingerprint | undefined {
+	try {
+		const st = fs.lstatSync(txDbPath);
+		if (st.isDirectory()) return undefined;
+		return {
+			dev: st.dev,
+			ino: st.ino,
+			size: st.size,
+			mtimeMs: st.mtimeMs,
+			ctimeMs: st.ctimeMs,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function isSameTxFileStat(
+	a: CatalogTxFileStatFingerprint,
+	b: CatalogTxFileStatFingerprint,
+): boolean {
+	return (
+		a.dev === b.dev &&
+		a.ino === b.ino &&
+		a.size === b.size &&
+		a.mtimeMs === b.mtimeMs &&
+		a.ctimeMs === b.ctimeMs
+	);
+}
+
+/**
+ * 确认 `txDbPath` 在当前仍处于损坏态（既未变为健康库也未被他进程持锁占用）：
+ * - 若可打开且 `BEGIN EXCLUSIVE` 正常或报 `SQLITE_BUSY`（说明已被他进程重建并持锁），均返回 `false`，绝不误删健康锁库。
+ */
+function isCatalogTxDbStillCorrupt(sqlite: NodeSqliteSyncModule, txDbPath: string): boolean {
+	let probeDb: import("node:sqlite").DatabaseSync | undefined;
+	let inTx = false;
+	try {
+		probeDb = new sqlite.DatabaseSync(txDbPath);
+		probeDb.exec("PRAGMA busy_timeout = 0;");
+		probeDb.exec("PRAGMA journal_mode = DELETE;");
+		probeDb.exec(
+			"CREATE TABLE IF NOT EXISTS catalog_tx_lock (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL DEFAULT 0);",
+		);
+		probeDb.exec("BEGIN EXCLUSIVE;");
+		inTx = true;
+		probeDb.exec("ROLLBACK;");
+		inTx = false;
+		return false;
+	} catch (err) {
+		return isSqliteCorruptOrNotDbError(err);
+	} finally {
+		if (probeDb && inTx) {
+			try {
+				probeDb.exec("ROLLBACK;");
+			} catch {
+				// 忽略
+			}
+		}
+		if (probeDb) {
+			try {
+				probeDb.close();
+			} catch {
+				// 忽略
+			}
+		}
+	}
+}
+
+function quarantineCorruptCatalogTxLockDb(
+	sqlite: NodeSqliteSyncModule,
+	txDbPath: string,
+	expectedStat?: CatalogTxFileStatFingerprint,
+): void {
+	if (!expectedStat) return;
+	const healLockDir = `${txDbPath}.heal.lock`;
+	let acquiredHealLock = false;
+	for (let attempt = 0; attempt < 3; attempt++) {
+		try {
+			fs.mkdirSync(healLockDir);
+			acquiredHealLock = true;
+			break;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "EEXIST") return;
+			try {
+				const st = fs.lstatSync(healLockDir);
+				if (st.isDirectory() && Date.now() - st.mtimeMs > CATALOG_LOCK_STALE_MS) {
+					try {
+						fs.rmdirSync(healLockDir);
+						continue;
+					} catch {
+						// 忽略并发清理
+					}
+				}
+			} catch {
+				continue;
+			}
+			sleepSyncBrief(15 * (attempt + 1));
+		}
+	}
+	if (!acquiredHealLock) return;
+
+	try {
+		const currentStat = captureTxFileStatFingerprint(txDbPath);
+		if (!currentStat || !isSameTxFileStat(currentStat, expectedStat)) {
+			// 另一并发进程已完成自愈或替换了新锁库，绝不误删新建的健康锁库
+			return;
+		}
+		if (!isCatalogTxDbStillCorrupt(sqlite, txDbPath)) {
+			// 防止 inode 复用或并发重建后的健康/持锁库被误删
+			return;
+		}
+		const quarantinePath = `${txDbPath}.corrupt.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+		let renamed = false;
+		try {
+			fs.renameSync(txDbPath, quarantinePath);
+			renamed = true;
+		} catch {
+			return;
+		}
+		if (renamed) {
+			for (const suffix of ["-journal", "-wal", "-shm"]) {
+				try {
+					fs.unlinkSync(`${txDbPath}${suffix}`);
+				} catch {
+					// 忽略不存在或不可删除的伴随日志
+				}
+			}
+			try {
+				fs.unlinkSync(quarantinePath);
+			} catch {
+				// 忽略临时隔离垃圾清理失败
+			}
+		}
+	} finally {
+		try {
+			fs.rmdirSync(healLockDir);
+		} catch {
+			// 忽略
+		}
+	}
+}
+
+/**
+ * 基于操作系统内核维护生命周期的跨进程事务互斥锁（优先使用 Node 内置 `node:sqlite` 的 `BEGIN EXCLUSIVE` 内核排他锁）：
+ * - 锁生命周期由 OS 内核（Linux/macOS POSIX `fcntl` / Windows `LockFileEx`）直接托管，彻底消除用户态锁陈旧超时与
+ *   `verifyBeforeCommit` 到 `renameSync` 之间的失锁覆盖窗口（P1-1）：只要持有进程存活，即使在 `renameSync` 前长时暂停，
+ *   其他进程也无法抢占提交；持有进程若崩溃退出，内核自动释放锁永不死锁；
+ * - 伴随锁库 `.${basename}.tx.db` 保留原地复用确保 inode 稳定；遇头损坏（`SQLITE_NOTADB`）或 B-tree 损坏（`SQLITE_CORRUPT`）
+ *   时按 inode 校验原子隔离自愈重建，杜绝损坏锁库永久阻塞写盘；同时兼容检测外部遗留 `${cachePath}.lock`；
+ * - 仅在运行环境不支持 `node:sqlite` 时退回目录锁降级路径。
+ */
+function withCatalogFileLockSync<T>(
+	cachePath: string,
+	fn: (stillOwnsLock: () => boolean) => T,
+	fallbackValue: T,
+): T {
+	const dir = path.dirname(cachePath);
+	try {
+		fs.mkdirSync(dir, { recursive: true });
+	} catch {
+		return fallbackValue;
+	}
+
+	const sqlite = loadNodeSqliteSync();
+	if (!sqlite) {
+		return withCatalogDirectoryFallbackLockSync(cachePath, fn, fallbackValue);
+	}
+
+	const txDbPath = path.join(dir, `.${path.basename(cachePath)}.tx.db`);
+	const txLockKey = canonicalizeCatalogTxLockKey(dir, cachePath);
+	if (activeCatalogTxLockPaths.has(txLockKey)) {
+		return fallbackValue;
+	}
+
+	let db: import("node:sqlite").DatabaseSync | undefined;
+	let inTransaction = false;
+	activeCatalogTxLockPaths.add(txLockKey);
+	try {
+		let acquired = false;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const preOpenStat = captureTxFileStatFingerprint(txDbPath);
+
+			try {
+				db = new sqlite.DatabaseSync(txDbPath);
+				db.exec(`PRAGMA busy_timeout = ${CATALOG_SQLITE_LOCK_BUSY_TIMEOUT_MS};`);
+				db.exec("PRAGMA journal_mode = DELETE;");
+				db.exec(
+					"CREATE TABLE IF NOT EXISTS catalog_tx_lock (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL DEFAULT 0);",
+				);
+				db.exec("BEGIN EXCLUSIVE;");
+				inTransaction = true;
+				// 执行实质写操作确保 OS 内核排他文件锁（fcntl/LockFileEx）立即生效至 COMMIT/close
+				db.exec(
+					"INSERT INTO catalog_tx_lock (id, seq) VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET seq = seq + 1;",
+				);
+				acquired = true;
+				break;
+			} catch (err) {
+				if (db && inTransaction) {
+					try {
+						db.exec("ROLLBACK;");
+					} catch {
+						// 忽略
+					}
+					inTransaction = false;
+				}
+				if (db) {
+					try {
+						db.close();
+					} catch {
+						// 忽略
+					}
+					db = undefined;
+				}
+				if (attempt === 0 && isSqliteCorruptOrNotDbError(err)) {
+					quarantineCorruptCatalogTxLockDb(sqlite, txDbPath, preOpenStat);
+					continue;
+				}
+				return fallbackValue;
+			}
+		}
+
+		if (!acquired) {
+			return fallbackValue;
+		}
+
+		// 兼容旧版外部进程或无 node:sqlite 降级进程持有的活跃 .lock 文件/目录锁（带短时退避重试，绝不强拆活跃外部锁）
+		const legacyLockPath = `${cachePath}.lock`;
+		let noActiveLegacy = false;
+		for (let legacyAttempt = 0; legacyAttempt < 4; legacyAttempt++) {
+			if (ensureNoActiveLegacyLock(legacyLockPath)) {
+				noActiveLegacy = true;
+				break;
+			}
+			if (legacyAttempt < 3) {
+				sleepSyncBrief(15 * (legacyAttempt + 1));
+			}
+		}
+		if (!noActiveLegacy) {
+			return fallbackValue;
+		}
+
+		let lockHeld = true;
+		const stillOwnsLock = (): boolean => lockHeld && !fs.existsSync(legacyLockPath);
+		try {
+			return fn(stillOwnsLock);
+		} finally {
+			lockHeld = false;
+		}
+	} catch {
+		return fallbackValue;
+	} finally {
+		if (db && inTransaction) {
+			try {
+				db.exec("COMMIT;");
+			} catch {
+				try {
+					db.exec("ROLLBACK;");
+				} catch {
+					// 忽略
+				}
+			}
+		}
+		if (db) {
+			try {
+				db.close();
+			} catch {
+				// 忽略
+			}
+		}
+		activeCatalogTxLockPaths.delete(txLockKey);
+	}
+}
+
+export interface ReadCachedCatalogOptions {
+	/** 当前账号认证指纹（用于校验磁盘快照归属；若磁盘快照属于另一账号，直接返回 undefined 触发新账号刷新） */
+	authFingerprint?: string;
+}
+
+/** 读取磁盘缓存的模型探测快照，并自动水合同一账号下未过期的动态观测窗口与 Checkpointer 水位 */
+export function readCachedCatalog(
+	env: NodeJS.ProcessEnv = process.env,
+	options?: ReadCachedCatalogOptions,
+): DiscoveredCatalogSnapshot | undefined {
 	try {
 		const cachePath = resolveModelCachePath(env);
+		if (options?.authFingerprint) {
+			setActiveObservedAuthFingerprint(options.authFingerprint);
+		}
 		if (!fs.existsSync(cachePath)) return undefined;
 		const raw = JSON.parse(fs.readFileSync(cachePath, "utf8")) as DiscoveredCatalogSnapshot;
 		if (raw?.version === 1 && Array.isArray(raw.models) && raw.models.length > 0) {
-			// 应用最新观测的容量与 Checkpointer 水位，并为旧版零费用缓存补全参考定价。
-			const calibrated = raw.models.map((m) => ({
-				...m,
-				cost: hasNonZeroModelCost(m.cost) ? m.cost : resolveBuiltinModelCost(m.id, m.name),
-				contextWindow: resolveAgyContextWindow(m.id, getObservedContextWindow(m.id) ?? m.contextWindow),
-			}));
+			// 磁盘快照缺失指纹（历史无归属旧缓存）或明确归属于另一账号：
+			// 均拒绝沿用无法证明归属的 tier / 私有模型列表 / updatedAt / 动态容量水位，返回 undefined 触发新账号纯净刷新。
+			if (options?.authFingerprint && raw.authFingerprint !== options.authFingerprint) {
+				return undefined;
+			}
+			const probeState = liveProbeStateByCachePath.get(cachePath);
+			const effectiveAuthFp = options?.authFingerprint ?? raw.authFingerprint;
+			if (effectiveAuthFp) {
+				setActiveObservedAuthFingerprint(effectiveAuthFp);
+			}
+			const authSwitchedFromLastProbe = Boolean(
+				options?.authFingerprint &&
+					probeState?.lastAuthFingerprint &&
+					probeState.lastAuthFingerprint !== options.authFingerprint,
+			);
+			const skipHydrationForRefresh = Boolean(
+				probeState?.refreshingAuth ||
+					(authSwitchedFromLastProbe && !raw.authFingerprint),
+			);
+			if (!skipHydrationForRefresh) {
+				hydrateObservedLimitsFromDisk(raw, Date.now(), effectiveAuthFp);
+			}
+			const calibrated = calibrateModelsForAccount(raw.models, effectiveAuthFp);
 			return { ...raw, models: calibrated };
 		}
 	} catch {
@@ -550,17 +1449,188 @@ export function readCachedCatalog(env: NodeJS.ProcessEnv = process.env): Discove
 	return undefined;
 }
 
-/** 将最新探测到的模型快照持久化至缓存目录 */
+export interface WriteCachedCatalogOptions {
+	/** 在执行最终原子 rename 前执行的最后一道一致性/持锁校验，返回 false 则立即中止提交并清理临时文件 */
+	verifyBeforeCommit?: () => boolean;
+}
+
+/**
+ * 将最新探测到的模型快照原子持久化至缓存目录（仅经由临时文件 `renameSync` 替换，绝不直接覆写目标文件产生半截 JSON）。
+ * 返回 `true` 表示确实原子落盘成功，失败时保留原有缓存文件并返回 `false`。
+ */
 export function writeCachedCatalog(
 	snapshot: DiscoveredCatalogSnapshot,
 	env: NodeJS.ProcessEnv = process.env,
-): void {
+	options?: WriteCachedCatalogOptions,
+): boolean {
+	let tmpPath: string | undefined;
 	try {
 		const cachePath = resolveModelCachePath(env);
-		fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-		fs.writeFileSync(cachePath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+		const dir = path.dirname(cachePath);
+		fs.mkdirSync(dir, { recursive: true });
+		const payload = `${JSON.stringify(snapshot, null, 2)}\n`;
+		const writtenTmpPath = path.join(
+			dir,
+			`.${path.basename(cachePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`,
+		);
+		tmpPath = writtenTmpPath;
+		fs.writeFileSync(writtenTmpPath, payload, "utf8");
+
+		// 兼容 Windows 短暂句柄占用：最多重试 3 次原子 rename；每次提交前先复核持锁围栏，失锁即中止提交绝不覆盖新进程快照
+		for (let attempt = 0; attempt < 3; attempt++) {
+			if (options?.verifyBeforeCommit && !options.verifyBeforeCommit()) {
+				return false;
+			}
+			try {
+				fs.renameSync(writtenTmpPath, cachePath);
+				tmpPath = undefined;
+				return true;
+			} catch (err) {
+				const code = (err as NodeJS.ErrnoException | undefined)?.code;
+				const retryable = code === "EPERM" || code === "EBUSY" || code === "EACCES";
+				if (!retryable || attempt === 2) {
+					return false;
+				}
+				sleepSyncBrief(15 * (attempt + 1));
+			}
+		}
+		return false;
 	} catch {
-		// 忽略只读文件系统异常
+		return false;
+	} finally {
+		if (tmpPath) {
+			try {
+				fs.unlinkSync(tmpPath);
+			} catch {
+				// 忽略清理异常
+			}
+		}
+	}
+}
+
+export interface PersistObservedLimitOptions {
+	/** 当前账号认证指纹，用于防止把新账号水位写入旧账号快照 */
+	authFingerprint?: string;
+}
+
+/**
+ * 将运行期刚观测到的模型窗口或 Checkpointer 触发水位增量写回本地模型缓存，避免重启后丢失。
+ * 磁盘中的 `models[].contextWindow` 始终保留基准容量（不覆盖为学习后的低水位），确保 7 天 TTL 过期后能自动还原。
+ * 仅在磁盘缓存已存在、账号一致且包含该模型时加锁合并更新，返回实际落盘结果。
+ */
+export function persistObservedModelLimitToCatalog(
+	modelId: string,
+	env: NodeJS.ProcessEnv = process.env,
+	options?: PersistObservedLimitOptions,
+): boolean {
+	try {
+		const cachePath = resolveModelCachePath(env);
+		if (!fs.existsSync(cachePath)) return false;
+		const probeState = liveProbeStateByCachePath.get(cachePath);
+		if (probeState?.refreshingAuth) return false;
+
+		return withCatalogFileLockSync(
+			cachePath,
+			(stillOwnsLock) => {
+				const loaded = readCatalogWithSignature(cachePath);
+				if (!loaded.rawText) return false;
+				const baseSignature = loaded.signature;
+				const raw = JSON.parse(loaded.rawText) as DiscoveredCatalogSnapshot;
+				if (raw?.version !== 1 || !Array.isArray(raw.models) || raw.models.length === 0) {
+					return false;
+				}
+				if (options?.authFingerprint && raw.authFingerprint !== options.authFingerprint) {
+					return false;
+				}
+				const targetBase = normalizeCheckpointCeilingModelKey(modelId);
+				const hasModel = raw.models.some(
+					(m) => m.id === modelId || normalizeCheckpointCeilingModelKey(m.id) === targetBase,
+				);
+				if (!hasModel) {
+					return false;
+				}
+
+				// 增量单模型合并：严格以锁内最新磁盘数据保留其他模型的观测窗口与学习水位，
+				// 仅写入当前目标 modelId（及其基础模型键）的新观测，绝不用本进程旧内存覆盖其他进程的最新落盘值。
+				const now = Date.now();
+				const effectiveAuthFp = options?.authFingerprint ?? raw.authFingerprint;
+				const bucket = observedLimitsByAccount.get(resolveObservedBucketKey(effectiveAuthFp));
+				const modelKeys = new Set<string>();
+				for (const m of raw.models) {
+					modelKeys.add(m.id);
+					modelKeys.add(normalizeCheckpointCeilingModelKey(m.id));
+				}
+
+				const nextWindows: Record<string, number> = {};
+				if (raw.observedWindows && typeof raw.observedWindows === "object") {
+					for (const [id, win] of Object.entries(raw.observedWindows)) {
+						const norm = normalizeReportedContextWindow(win);
+						if (
+							norm !== undefined &&
+							(modelKeys.has(id) || modelKeys.has(normalizeCheckpointCeilingModelKey(id)))
+						) {
+							nextWindows[id] = norm;
+						}
+					}
+				}
+				const targetWin = bucket?.windows.get(modelId);
+				if (targetWin !== undefined) {
+					nextWindows[modelId] = targetWin;
+				}
+
+				const nextCeilings: Record<string, ObservedCheckpointCeilingRecord> = {};
+				if (raw.observedCheckpointCeilings && typeof raw.observedCheckpointCeilings === "object") {
+					for (const [id, entry] of Object.entries(raw.observedCheckpointCeilings)) {
+						const key = normalizeCheckpointCeilingModelKey(id);
+						if (!modelKeys.has(key)) continue;
+						const rec: ObservedCheckpointCeilingRecord | undefined =
+							typeof entry === "number"
+								? { ceiling: Math.floor(entry), updatedAt: raw.updatedAt ?? now }
+								: entry && typeof entry === "object"
+									? { ceiling: Math.floor(entry.ceiling), updatedAt: entry.updatedAt }
+									: undefined;
+						if (isFreshObservedCeilingRecord(rec, now)) {
+							nextCeilings[key] = rec;
+						}
+					}
+				}
+				const memTargetCeiling = bucket?.ceilings.get(targetBase);
+				if (isFreshObservedCeilingRecord(memTargetCeiling, now)) {
+					const diskTargetCeiling = nextCeilings[targetBase];
+					if (diskTargetCeiling) {
+						nextCeilings[targetBase] = {
+							ceiling: Math.min(diskTargetCeiling.ceiling, memTargetCeiling.ceiling),
+							updatedAt: Math.max(diskTargetCeiling.updatedAt, memTargetCeiling.updatedAt),
+						};
+					} else {
+						nextCeilings[targetBase] = {
+							ceiling: memTargetCeiling.ceiling,
+							updatedAt: memTargetCeiling.updatedAt,
+						};
+					}
+				}
+
+				const nextSnapshot: DiscoveredCatalogSnapshot = {
+					version: 1,
+					updatedAt: raw.updatedAt,
+					...(effectiveAuthFp ? { authFingerprint: effectiveAuthFp } : {}),
+					...(raw.tier ? { tier: raw.tier } : {}),
+					models: raw.models,
+					modelEfforts: raw.modelEfforts ?? {},
+					...(Object.keys(nextWindows).length > 0 ? { observedWindows: nextWindows } : {}),
+					...(Object.keys(nextCeilings).length > 0
+						? { observedCheckpointCeilings: nextCeilings }
+						: {}),
+				};
+				return writeCachedCatalog(nextSnapshot, env, {
+					verifyBeforeCommit: () =>
+						stillOwnsLock() && captureCatalogFileSignature(cachePath) === baseSignature,
+				});
+			},
+			false,
+		);
+	} catch {
+		return false;
 	}
 }
 
@@ -571,10 +1641,22 @@ const liveProbeStateByCachePath = new Map<
 		inFlight?: Promise<DiscoveredCatalogSnapshot>;
 		inFlightAuthFingerprint?: string;
 		lastSnapshot?: DiscoveredCatalogSnapshot;
+		lastSnapshotGeneration?: number;
 		lastAuthFingerprint?: string;
 		lastAt: number;
+		probeGeneration: number;
+		refreshingAuth?: boolean;
 	}
 >();
+
+/** 清理进程内在线模型探测短缓存（如 `/agy logout` 后立即失效 15 秒内存缓存，确保后续登录重新探测） */
+export function clearLiveCatalogProbeCache(env?: NodeJS.ProcessEnv): void {
+	if (env) {
+		liveProbeStateByCachePath.delete(resolveModelCachePath(env));
+		return;
+	}
+	liveProbeStateByCachePath.clear();
+}
 
 function raceCatalogProbeWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
@@ -677,7 +1759,7 @@ export async function probeLiveAntigravityCatalog(
 	}
 
 	if (!state) {
-		state = { lastAt: 0 };
+		state = { lastAt: 0, probeGeneration: 0 };
 		liveProbeStateByCachePath.set(cacheKey, state);
 	}
 
@@ -687,7 +1769,16 @@ export async function probeLiveAntigravityCatalog(
 			: state.inFlight;
 	if (!inFlight) {
 		const targetState = state;
-		const runPromise = (async () => {
+		const myGeneration = ++targetState.probeGeneration;
+		const isAuthResetProbe = Boolean(opts.refreshAuth || authChangedSinceLastProbe);
+		if (isAuthResetProbe) {
+			targetState.refreshingAuth = true;
+			targetState.lastSnapshot = undefined;
+			targetState.lastSnapshotGeneration = undefined;
+			targetState.lastAt = 0;
+		}
+		let runPromise: Promise<DiscoveredCatalogSnapshot> | undefined;
+		runPromise = (async (): Promise<DiscoveredCatalogSnapshot> => {
 			if (opts.refreshAuth) {
 				await processManager.invalidateForAuthRefresh();
 			}
@@ -714,18 +1805,139 @@ export async function probeLiveAntigravityCatalog(
 					sessionRes.models?.availableModels ?? [],
 					sessionRes.configOptions ?? [],
 				);
-				const snapshot: DiscoveredCatalogSnapshot = {
-					version: 1,
-					updatedAt: Date.now(),
-					tier: sessionRes._meta?.antigravity?.tier,
-					models: models.length > 0 ? models : getSeedModels(),
-					modelEfforts,
+				const baseDiscoveredModels = models.length > 0 ? models : getSeedModels();
+				const diskModels = stripObservedLimitsForDiskModels(baseDiscoveredModels);
+
+				const resolveSupersededSnapshot = async (): Promise<DiscoveredCatalogSnapshot | undefined> => {
+					if (targetState.inFlight && targetState.inFlight !== runPromise) {
+						return await targetState.inFlight;
+					}
+					if (
+						targetState.lastSnapshot &&
+						targetState.lastSnapshotGeneration === targetState.probeGeneration
+					) {
+						return targetState.lastSnapshot;
+					}
+					return undefined;
 				};
-				writeCachedCatalog(snapshot, opts.env);
-				targetState.lastSnapshot = snapshot;
-				targetState.lastAuthFingerprint = conn.authFingerprint;
-				targetState.lastAt = Date.now();
-				return snapshot;
+
+				// 代次校验：若期间已发起更新的账号刷新探测，优先等待更新代次 inFlight，绝不回传旧账号 lastSnapshot（P1-13）
+				if (targetState.probeGeneration !== myGeneration) {
+					const superseded = await resolveSupersededSnapshot();
+					if (superseded) {
+						return superseded;
+					}
+					return {
+						version: 1,
+						updatedAt: Date.now(),
+						authFingerprint: conn.authFingerprint,
+						tier: sessionRes._meta?.antigravity?.tier,
+						models: calibrateModelsForAccount(diskModels, conn.authFingerprint),
+						modelEfforts,
+					};
+				}
+
+				const isAuthStillCurrent = (): boolean =>
+					!conn.isAuthStale && computeAgyAuthStateFingerprint(config) === currentAuthFingerprint;
+
+				const now = Date.now();
+				// 若探测飞行中途外部账号已切换或当前连接认证已失效，放弃写盘与内存回拨，杜绝跨进程覆盖新账号权威缓存（P1-13）
+				if (!isAuthStillCurrent()) {
+					return {
+						version: 1,
+						updatedAt: now,
+						authFingerprint: conn.authFingerprint,
+						tier: sessionRes._meta?.antigravity?.tier,
+						models: calibrateModelsForAccount(diskModels, conn.authFingerprint),
+						modelEfforts,
+					};
+				}
+
+				// 认证重置/活跃指纹切换独立于磁盘文件锁执行，避免锁竞争失败时遗留旧账号内存水位（P1-13）
+				if (isAuthResetProbe) {
+					clearObservedModelLimits(conn.authFingerprint);
+				}
+				setActiveObservedAuthFingerprint(conn.authFingerprint);
+
+				let finalRuntimeSnapshot: DiscoveredCatalogSnapshot | undefined;
+				// 整个读改写合并事务在互斥文件锁内完成，并在提交前校验持锁、代次、认证状态与文件签名，杜绝失锁旧事务或并发覆盖新进程观测
+				withCatalogFileLockSync(
+					cacheKey,
+					(stillOwnsLock) => {
+						if (targetState.probeGeneration !== myGeneration || !isAuthStillCurrent()) {
+							return false;
+						}
+						const loaded = readCatalogWithSignature(cacheKey);
+						const baseSignature = loaded.signature;
+						if (!isAuthResetProbe && loaded.rawText) {
+							try {
+								const diskRaw = JSON.parse(loaded.rawText) as DiscoveredCatalogSnapshot;
+								if (
+									diskRaw?.version === 1 &&
+									Array.isArray(diskRaw.models) &&
+									diskRaw.models.length > 0 &&
+									diskRaw.authFingerprint === conn.authFingerprint
+								) {
+									// 同账号锁内读改写合并：优先尊重锁内磁盘上其他进程刚落盘的最新窗口观测，避免旧内存倒退覆盖
+									hydrateObservedLimitsFromDisk(diskRaw, now, conn.authFingerprint, true);
+								}
+							} catch {
+								// 忽略损坏磁盘旧缓存
+							}
+						}
+						const persistedLimits = collectPersistableObservedLimits(
+							diskModels,
+							conn.authFingerprint,
+							now,
+						);
+						const diskSnapshot: DiscoveredCatalogSnapshot = {
+							version: 1,
+							updatedAt: now,
+							authFingerprint: conn.authFingerprint,
+							tier: sessionRes._meta?.antigravity?.tier,
+							models: diskModels,
+							modelEfforts,
+							...persistedLimits,
+						};
+						const runtimeSnapshot: DiscoveredCatalogSnapshot = {
+							...diskSnapshot,
+							models: calibrateModelsForAccount(diskModels, conn.authFingerprint),
+						};
+						finalRuntimeSnapshot = runtimeSnapshot;
+						return writeCachedCatalog(diskSnapshot, opts.env, {
+							verifyBeforeCommit: () =>
+								targetState.probeGeneration === myGeneration &&
+								isAuthStillCurrent() &&
+								stillOwnsLock() &&
+								captureCatalogFileSignature(cacheKey) === baseSignature,
+						});
+					},
+					false,
+				);
+
+				if (targetState.probeGeneration !== myGeneration) {
+					const superseded = await resolveSupersededSnapshot();
+					if (superseded) {
+						return superseded;
+					}
+				}
+
+				const resolvedRuntimeSnapshot: DiscoveredCatalogSnapshot =
+					finalRuntimeSnapshot ?? {
+						version: 1,
+						updatedAt: now,
+						authFingerprint: conn.authFingerprint,
+						tier: sessionRes._meta?.antigravity?.tier,
+						models: calibrateModelsForAccount(diskModels, conn.authFingerprint),
+						modelEfforts,
+					};
+				if (targetState.probeGeneration === myGeneration && isAuthStillCurrent()) {
+					targetState.lastSnapshot = resolvedRuntimeSnapshot;
+					targetState.lastSnapshotGeneration = myGeneration;
+					targetState.lastAuthFingerprint = conn.authFingerprint;
+					targetState.lastAt = Date.now();
+				}
+				return resolvedRuntimeSnapshot;
 			} finally {
 				if (sessionRes.sessionId) {
 					await conn.closeSessionSafe(sessionRes.sessionId);
@@ -733,6 +1945,9 @@ export async function probeLiveAntigravityCatalog(
 				}
 			}
 		})().finally(() => {
+			if (targetState.probeGeneration === myGeneration) {
+				targetState.refreshingAuth = false;
+			}
 			if (targetState.inFlight === runPromise) {
 				targetState.inFlight = undefined;
 				targetState.inFlightAuthFingerprint = undefined;

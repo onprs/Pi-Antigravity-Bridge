@@ -145,7 +145,7 @@ function canonicalizeMessage(msg: UserMessage | AssistantMessage | ToolResultMes
 }
 
 /**
- * 计算有序可见消息列表的确定性 SHA-256 摘要（忽略时间戳与统计噪音）。
+ * 计算有序可见消息列表的确定性 SHA-256 摘要（忽略时间戳与统计噪音，兼容 `pi-traffic-optimization` 归档投影改写）。
  */
 export function computeTranscriptDigest(
 	visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
@@ -153,6 +153,96 @@ export function computeTranscriptDigest(
 	const hash = crypto.createHash("sha256");
 	for (const msg of visibleMessages) {
 		hash.update(`${JSON.stringify(canonicalizeMessage(msg))}\n`);
+	}
+	return hash.digest("hex");
+}
+
+function hashImageData(data: string): string {
+	return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+function canonicalizeMessageStrict(
+	msg: UserMessage | AssistantMessage | ToolResultMessage,
+): unknown {
+	if (msg.role === "user") {
+		if (typeof msg.content === "string") {
+			return { role: "user", content: msg.content };
+		}
+		return {
+			role: "user",
+			content: msg.content.map((part) => {
+				if (part.type === "text") {
+					return { type: "text", text: part.text };
+				}
+				return {
+					type: "image",
+					mimeType: part.mimeType,
+					dataHash: hashImageData(part.data),
+				};
+			}),
+		};
+	}
+
+	if (msg.role === "assistant") {
+		return {
+			role: "assistant",
+			provider: msg.provider,
+			model: msg.model,
+			responseId: msg.responseId ?? "",
+			stopReason: msg.stopReason,
+			errorMessage: msg.errorMessage ?? "",
+			content: msg.content.map((part) => {
+				if (part.type === "text") {
+					return { type: "text", text: part.text };
+				}
+				if (part.type === "thinking") {
+					return {
+						type: "thinking",
+						thinking: part.thinking,
+						redacted: Boolean(part.redacted),
+						...(part.redacted && part.thinkingSignature
+							? { signatureHash: hashImageData(part.thinkingSignature) }
+							: {}),
+					};
+				}
+				return {
+					type: "toolCall",
+					id: part.id,
+					name: part.name,
+					arguments: part.arguments ?? {},
+				};
+			}),
+		};
+	}
+
+	return {
+		role: "toolResult",
+		toolCallId: msg.toolCallId,
+		toolName: msg.toolName,
+		isError: msg.isError,
+		content: msg.content.map((part) => {
+			if (part.type === "text") {
+				return { type: "text", text: part.text };
+			}
+			return {
+				type: "image",
+				mimeType: part.mimeType,
+				dataHash: hashImageData(part.data),
+			};
+		}),
+	};
+}
+
+/**
+ * 计算严格全内容 SHA-256 摘要，完整纳入工具结果正文、图片内容哈希及 assistant 的 provider/model/responseId 归属。
+ * 专用于破坏性压缩边界校验，防止 `context_edit` 改写历史内容或跨会话同 provider 消息绕过结构摘要校验。
+ */
+export function computeStrictCompactionDigest(
+	visibleMessages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+): string {
+	const hash = crypto.createHash("sha256");
+	for (const msg of visibleMessages) {
+		hash.update(`${JSON.stringify(canonicalizeMessageStrict(msg))}\n`);
 	}
 	return hash.digest("hex");
 }
@@ -219,6 +309,47 @@ export function extractAuxiliaryTaskInstructions(context: TranscriptContext): st
 		return raw.slice(0, 8_000);
 	}
 	return raw;
+}
+
+/**
+ * 保守估算一段历史消息序列用于重放时的 token 占用（供 SQLite 分叉余量判定复用）。
+ * 支持传入 `stopAfterTokens` 上限，累计超过上限即提前退出，避免无谓全量扫描超长历史。
+ */
+export function estimateReplayHistoryTokens(
+	messages: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+	stopAfterTokens = Number.POSITIVE_INFINITY,
+): number {
+	let total = 0;
+	for (const msg of messages) {
+		const blocks = serializeReplayHistoryEntry(msg);
+		total += measurePromptBlocksSize(blocks).tokens;
+		if (total > stopAfterTokens) {
+			return total;
+		}
+	}
+	return total;
+}
+
+/** 早退检测剩余历史整体是否能与完整摘要一同装入指定双预算内（避免预算充足时对摘要触发不必要的比例裁切） */
+function canFitAllHistoryWithin(
+	history: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+	maxBytes: number,
+	maxTokens: number,
+): boolean {
+	if (history.length === 0) return true;
+	if (maxBytes <= 0 || maxTokens <= 0) return false;
+	let usedBytes = 0;
+	let usedTokens = 0;
+	for (const msg of history) {
+		const blocks = serializeReplayHistoryEntry(msg);
+		const size = measurePromptBlocksSize(blocks);
+		usedBytes += size.bytes;
+		usedTokens += size.tokens;
+		if (usedBytes > maxBytes || usedTokens > maxTokens) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /** 将单条或多条新增的 `UserMessage` 转换为 ACP `PromptBlock[]` */
@@ -323,6 +454,59 @@ const MAX_SINGLE_REPLAY_TOOL_TEXT_BYTES = 4_000;
 const MAX_SINGLE_REPLAY_TOOL_ARGS_BYTES = 2_000;
 const MAX_SINGLE_REPLAY_MESSAGE_TEXT_BYTES = 16_000;
 
+/**
+ * Pi `convertToLlm` 将 `compactionSummary` / `branchSummary` 投影为普通 `user` 消息时的标准前后缀。
+ * 在历史超预算倒序截断时识别并优先保护位于首位的此类摘要，防止整份压缩摘要被当作最早普通消息裁掉。
+ */
+const PI_COMPACTION_SUMMARY_PREFIX =
+	"The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const PI_BRANCH_SUMMARY_PREFIX =
+	"The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
+
+/**
+ * 按模型有效窗口 60% 计算多步 SQLite 预注入默认历史估算预算，
+ * 为系统提示词、工具声明、后续多轮生成以及 AGY 原生 Checkpointer 留出充足余量。
+ */
+function resolveDefaultPreloadHistoryTokenBudget(contextWindow: number): number {
+	return Math.min(MAX_PRELOAD_TOTAL_HISTORY_TOKENS, Math.floor(contextWindow * 0.6));
+}
+
+/** 提取位于历史首位的 Pi `compactionSummary` / `branchSummary` 纯文本消息，供预算超限时优先保留 */
+function extractProtectedLeadingSummary(
+	historySlice: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+):
+	| {
+			entryText: string;
+			remainingHistory: readonly (UserMessage | AssistantMessage | ToolResultMessage)[];
+	  }
+	| undefined {
+	if (historySlice.length === 0) return undefined;
+	const first = historySlice[0];
+	if (first.role !== "user") return undefined;
+
+	let rawText = "";
+	if (typeof first.content === "string") {
+		rawText = first.content;
+	} else {
+		if (!first.content.every((part): part is TextContent => part.type === "text")) {
+			return undefined;
+		}
+		rawText = first.content.map((part) => part.text).join("\n");
+	}
+	const trimmed = rawText.trim();
+	const isCompactionSummary =
+		trimmed.startsWith(PI_COMPACTION_SUMMARY_PREFIX) && trimmed.endsWith("</summary>");
+	const isBranchSummary =
+		trimmed.startsWith(PI_BRANCH_SUMMARY_PREFIX) && trimmed.endsWith("</summary>");
+	if (!isCompactionSummary && !isBranchSummary) {
+		return undefined;
+	}
+	return {
+		entryText: `<user>\n${rawText}\n</user>`,
+		remainingHistory: historySlice.slice(1),
+	};
+}
+
 /** 写入本地新建 SQLite 会话的一对预注入历史步（严格满足 `user -> assistant` 交替角色约束） */
 export interface PreloadedSqliteTurn {
 	userText: string;
@@ -359,6 +543,8 @@ export interface FreshReplayPlan {
 	singleStepFallbackBlocks: AcpPromptBlock[];
 	/** 超出多步总窗口预算而被省略的最早期历史消息数 */
 	omittedMessageCount: number;
+	/** 是否对单条超预算历史消息执行了中间腰斩截断（供路径 2 识别并无损回退路径 3，P1-11） */
+	truncatedHistoryEntry?: boolean;
 }
 
 export interface PromptBlocksPreloadPlan {
@@ -441,29 +627,59 @@ export function exceedsSafeSingleStepBudget(
 	return measured.bytes > maxSingleStepBytes || measured.tokens > maxSingleStepTokens;
 }
 
+function utf8LeadByteLenForReplay(byte: number): number {
+	if (byte < 0x80) return 1;
+	if ((byte & 0xe0) === 0xc0) return 2;
+	if ((byte & 0xf0) === 0xe0) return 3;
+	if ((byte & 0xf8) === 0xf0) return 4;
+	return 1;
+}
+
+function sliceUtf8PrefixSafe(buf: Buffer, maxBytes: number): string {
+	if (maxBytes <= 0 || buf.length === 0) return "";
+	if (buf.length <= maxBytes) return buf.toString("utf8");
+	let i = maxBytes - 1;
+	while (i > 0 && (buf[i] & 0xc0) === 0x80) {
+		i--;
+	}
+	const leadLen = utf8LeadByteLenForReplay(buf[i]);
+	const end = i + leadLen <= maxBytes ? i + leadLen : i;
+	return buf.subarray(0, end).toString("utf8");
+}
+
+function sliceUtf8SuffixSafe(buf: Buffer, maxBytes: number): string {
+	if (maxBytes <= 0 || buf.length === 0) return "";
+	if (buf.length <= maxBytes) return buf.toString("utf8");
+	let start = buf.length - maxBytes;
+	while (start < buf.length && (buf[start] & 0xc0) === 0x80) {
+		start++;
+	}
+	return buf.subarray(start).toString("utf8");
+}
+
 function truncateUtf8Middle(
 	text: string,
 	maxBytes: number,
 	marker: string,
 	headRatio = 0.65,
 ): string {
-	const totalBytes = Buffer.byteLength(text, "utf8");
-	if (totalBytes <= maxBytes) {
+	const buf = Buffer.from(text, "utf8");
+	if (buf.length <= maxBytes) {
 		return text;
 	}
 	const markerBytes = Buffer.byteLength(marker, "utf8");
-	const budget = Math.max(128, maxBytes - markerBytes);
+	const budget = maxBytes - markerBytes;
+	if (budget < 16) {
+		return sliceUtf8PrefixSafe(buf, Math.max(0, maxBytes));
+	}
 	const headBudget = Math.floor(budget * headRatio);
-	const tailBudget = Math.max(64, budget - headBudget);
-	const buf = Buffer.from(text, "utf8");
-	// 使用 TextDecoder 自动处理多字节 UTF-8 边界，避免产生残缺代理对
-	const decoder = new TextDecoder("utf-8", { fatal: false });
-	const headStr = decoder.decode(buf.subarray(0, headBudget));
-	const tailStr = decoder.decode(buf.subarray(buf.length - tailBudget));
+	const tailBudget = Math.max(0, budget - headBudget);
+	const headStr = sliceUtf8PrefixSafe(buf, headBudget);
+	const tailStr = sliceUtf8SuffixSafe(buf, tailBudget);
 	return `${headStr}${marker}${tailStr}`;
 }
 
-/** 按双重安全预算（UTF-8 字节 + 保守 token 估算）做中间裁切，默认偏向保留尾部关键提问 */
+/** 按双重安全预算（UTF-8 字节 + 保守 token 估算）做中间裁切，默认偏向保留尾部关键提问（P2-9 无硬 256B 下限且无 U+FFFD） */
 function truncateTextMiddleToSafeBudget(
 	text: string,
 	maxBytes: number,
@@ -471,21 +687,38 @@ function truncateTextMiddleToSafeBudget(
 	marker: string,
 	headRatio = 0.35,
 ): string {
+	const hardMaxBytes = Math.max(16, Math.floor(maxBytes));
+	const hardMaxTokens = Math.max(8, Math.floor(maxTokens));
+	const minByteCap = Math.min(hardMaxBytes, Math.max(32, Buffer.byteLength(marker, "utf8") + 32));
 	let current = text;
-	let byteCap = Math.max(256, maxBytes);
-	for (let attempt = 0; attempt < 6; attempt++) {
+	let byteCap = hardMaxBytes;
+	for (let attempt = 0; attempt < 8; attempt++) {
 		const b = Buffer.byteLength(current, "utf8");
 		const t = estimateStepTokens(current);
-		if (b <= maxBytes && t <= maxTokens) {
+		if (b <= hardMaxBytes && t <= hardMaxTokens) {
 			return current;
 		}
-		if (t > maxTokens) {
-			const shrinkRatio = Math.max(0.25, (maxTokens * 0.92) / t);
-			byteCap = Math.max(256, Math.min(byteCap, Math.floor(b * shrinkRatio)));
+		if (t > hardMaxTokens) {
+			const shrinkRatio = Math.max(0.25, (hardMaxTokens * 0.9) / t);
+			const nextCap = Math.min(byteCap, Math.floor(b * shrinkRatio));
+			if (nextCap < minByteCap) {
+				byteCap = Math.max(16, nextCap);
+			} else {
+				byteCap = nextCap;
+			}
 		} else {
-			byteCap = Math.max(256, maxBytes);
+			byteCap = hardMaxBytes;
 		}
 		current = truncateUtf8Middle(text, byteCap, marker, headRatio);
+	}
+	if (estimateStepTokens(current) > hardMaxTokens) {
+		// 极高符号密度下兜底按前缀严格收口到 token 预算内
+		const buf = Buffer.from(current, "utf8");
+		let cap = Math.min(buf.length, hardMaxBytes);
+		while (cap > 16 && estimateStepTokens(sliceUtf8PrefixSafe(buf, cap)) > hardMaxTokens) {
+			cap = Math.floor(cap * 0.8);
+		}
+		current = sliceUtf8PrefixSafe(buf, cap);
 	}
 	return current;
 }
@@ -813,6 +1046,13 @@ function splitHistoryAndActiveTail(
 		return { historySlice: [], activeTail: [] };
 	}
 	if (visibleMessages.every((m) => m.role === "user")) {
+		// 纯 user 序列若首位为 Pi compactionSummary / branchSummary 且后跟实际用户消息，拆分首位摘要以享受受保护重放预算
+		if (visibleMessages.length >= 2 && extractProtectedLeadingSummary(visibleMessages)) {
+			return {
+				historySlice: visibleMessages.slice(0, 1),
+				activeTail: visibleMessages.slice(1),
+			};
+		}
 		return { historySlice: [], activeTail: visibleMessages };
 	}
 
@@ -900,6 +1140,61 @@ export function buildPromptBlocksPreloadPlan(
 	);
 	const minProtectedTextBytes = Math.min(chunkBytesLimit, 16_384);
 	const minProtectedTextTokens = Math.min(chunkTokensLimit, 4_096);
+	const combinedTextBytes = Buffer.byteLength(combinedText, "utf8");
+	const combinedTextTokens = estimateStepTokens(combinedText);
+
+	// 严格守住 maxStepBytes / maxStepTokens：若大量图片叠加文本超出单步预算，在单步降级块中优先省略最旧的多余图片为占位文本（P1-10）
+	let fallbackNonTextBlocks = nonTextBlocks;
+	let fallbackTextPrefix = "";
+	if (nonTextBlocks.length > 0) {
+		const desiredTextReserveBytes = Math.min(combinedTextBytes, minProtectedTextBytes);
+		const desiredTextReserveTokens = Math.min(combinedTextTokens, minProtectedTextTokens);
+		const maxAllowedNonTextBytes = Math.max(
+			0,
+			maxStepBytes - wrapperOverheadBytes - desiredTextReserveBytes,
+		);
+		const maxAllowedNonTextTokens = Math.max(
+			0,
+			maxStepTokens - wrapperOverheadTokens - desiredTextReserveTokens,
+		);
+		if (
+			nonTextMeasured.bytes > maxAllowedNonTextBytes ||
+			nonTextMeasured.tokens > maxAllowedNonTextTokens
+		) {
+			const keptReversed: AcpPromptBlock[] = [];
+			let accBytes = 0;
+			let accTokens = 0;
+			let omittedImages = 0;
+			for (let idx = nonTextBlocks.length - 1; idx >= 0; idx--) {
+				const b = nonTextBlocks[idx];
+				const m = measurePromptBlocksSize([b]);
+				if (
+					accBytes + m.bytes <= maxAllowedNonTextBytes &&
+					accTokens + m.tokens <= maxAllowedNonTextTokens
+				) {
+					keptReversed.push(b);
+					accBytes += m.bytes;
+					accTokens += m.tokens;
+				} else {
+					omittedImages++;
+				}
+			}
+			fallbackNonTextBlocks = keptReversed.reverse();
+			if (omittedImages > 0) {
+				fallbackTextPrefix = `[Note: ${omittedImages} earlier image(s) omitted to stay within single-step prompt limit]\n`;
+			}
+		}
+	}
+
+	const fallbackNonTextMeasured = measurePromptBlocksSize(fallbackNonTextBlocks);
+	const strictFallbackTextBytesLimit = Math.max(
+		256,
+		Math.min(chunkBytesLimit, maxStepBytes - fallbackNonTextMeasured.bytes - wrapperOverheadBytes),
+	);
+	const strictFallbackTextTokensLimit = Math.max(
+		128,
+		Math.min(chunkTokensLimit, maxStepTokens - fallbackNonTextMeasured.tokens - wrapperOverheadTokens),
+	);
 	const finalTextBytesLimit = Math.max(
 		minProtectedTextBytes,
 		Math.min(chunkBytesLimit, maxStepBytes - nonTextMeasured.bytes - wrapperOverheadBytes),
@@ -909,10 +1204,12 @@ export function buildPromptBlocksPreloadPlan(
 		Math.min(chunkTokensLimit, maxStepTokens - nonTextMeasured.tokens - wrapperOverheadTokens),
 	);
 
-	// 若超限纯粹源自图片数量过多而文本本身位于保护预算内，原样保留块结构，避免无意义裁切短文本
-	const combinedTextBytes = Buffer.byteLength(combinedText, "utf8");
-	const combinedTextTokens = estimateStepTokens(combinedText);
-	if (combinedTextBytes <= finalTextBytesLimit && combinedTextTokens <= finalTextTokensLimit) {
+	// 仅当全部文本与图片整体位于单步预算内时原样保留块结构
+	const totalOriginalMeasured = measurePromptBlocksSize(promptBlocks);
+	if (
+		totalOriginalMeasured.bytes <= maxStepBytes &&
+		totalOriginalMeasured.tokens <= maxStepTokens
+	) {
 		return {
 			preloadedTurns: [],
 			finalPromptBlocks: [...promptBlocks],
@@ -920,18 +1217,34 @@ export function buildPromptBlocksPreloadPlan(
 		};
 	}
 
-	// 单步安全降级块：保留头部 35% 与末尾 65%（优先保住末尾问题与输出格式要求）
-	const fallbackText = truncateTextMiddleToSafeBudget(
-		combinedText,
-		finalTextBytesLimit,
-		finalTextTokensLimit,
-		"\n...[middle content omitted to stay within single-step limit]...\n",
-		0.35,
-	);
+	// 单步安全降级块：保留头部 35% 与末尾 65%，并严格遵守剩余单步预算（含裁剪后的图片数量）
+	const fallbackCombinedText = fallbackTextPrefix
+		? combinedText
+			? `${fallbackTextPrefix}${combinedText}`
+			: fallbackTextPrefix.trimEnd()
+		: combinedText;
+	const fallbackText =
+		fallbackCombinedText.length > 0
+			? truncateTextMiddleToSafeBudget(
+					fallbackCombinedText,
+					strictFallbackTextBytesLimit,
+					strictFallbackTextTokensLimit,
+					"\n...[middle content omitted to stay within single-step limit]...\n",
+					0.35,
+				)
+			: "";
 	const singleStepFallbackBlocks: AcpPromptBlock[] = [
 		...(fallbackText ? [{ type: "text" as const, text: fallbackText }] : []),
-		...nonTextBlocks,
+		...fallbackNonTextBlocks,
 	];
+
+	if (combinedTextBytes <= finalTextBytesLimit && combinedTextTokens <= finalTextTokensLimit) {
+		return {
+			preloadedTurns: [],
+			finalPromptBlocks: [...promptBlocks],
+			singleStepFallbackBlocks,
+		};
+	}
 
 	const rawChunks = splitTextToSafeChunks(combinedText, finalTextBytesLimit, finalTextTokensLimit);
 	if (rawChunks.length <= 1) {
@@ -997,10 +1310,18 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		};
 	}
 
-	const { historySlice, activeTail } =
+	const { historySlice: rawHistorySlice, activeTail } =
 		visibleMessages.length > 0
 			? splitHistoryAndActiveTail(visibleMessages)
 			: { historySlice: [], activeTail: [] };
+	// 若未显式提供后端原生摘要，自动识别并保护首位 Pi compactionSummary / branchSummary，防止超预算截断时被整段丢弃
+	const protectedLeadingSummary = !priorSummaryText
+		? extractProtectedLeadingSummary(rawHistorySlice)
+		: undefined;
+	const effectivePriorSummaryText = priorSummaryText ?? protectedLeadingSummary?.entryText;
+	const historySlice = protectedLeadingSummary
+		? protectedLeadingSummary.remainingHistory
+		: rawHistorySlice;
 	const rawTailBlocks = buildActiveTailBlocks(activeTail);
 	const wsBytes = workspaceContextBlock ? Buffer.byteLength(workspaceContextBlock, "utf8") + 1 : 0;
 	const wsTokens = workspaceContextBlock ? estimateStepTokens(workspaceContextBlock) + 1 : 0;
@@ -1014,10 +1335,7 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		32_000,
 		options.maxContextWindowTokens ?? DEFAULT_CONTEXT_WINDOW_TOKENS,
 	);
-	const defaultTotalHistoryTokens = Math.min(
-		MAX_PRELOAD_TOTAL_HISTORY_TOKENS,
-		Math.floor(contextWindow * 0.6),
-	);
+	const defaultTotalHistoryTokens = resolveDefaultPreloadHistoryTokenBudget(contextWindow);
 	const totalHistoryTokenBudget = Math.max(
 		0,
 		options.maxTotalHistoryTokens ?? Math.max(8_000, defaultTotalHistoryTokens),
@@ -1051,8 +1369,53 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 	}
 
 	const tailMeasured = measurePromptBlocksSize(rawTailBlocks);
-	const singleStepTailBudgetBytes = Math.max(1_024, maxStepBytes - fallbackWsBytes - 128);
-	const singleStepTailBudgetTokens = Math.max(512, maxStepTokens - fallbackWsTokens - 64);
+	const baseSingleStepTailBudgetBytes = Math.max(1_024, maxStepBytes - fallbackWsBytes - 128);
+	const baseSingleStepTailBudgetTokens = Math.max(512, maxStepTokens - fallbackWsTokens - 64);
+
+	// 只要存在首位受保护摘要，统一基于扣除工作区后的可用单步预算（而非整步总上限）预留保底空间，
+	// 既消除 activeTail 接近单步上限的空洞，又防止大工作区上下文把摘要预留挤为零（P2-1）。
+	let reservedSummaryForOversizedTailBytes = 0;
+	let reservedSummaryForOversizedTailTokens = 0;
+	if (effectivePriorSummaryText) {
+		const rawSumBytes = Buffer.byteLength(effectivePriorSummaryText, "utf8") + 1;
+		const rawSumTokens = estimateStepTokens(effectivePriorSummaryText) + 1;
+		const maxReserveBytes = Math.min(
+			Math.floor(baseSingleStepTailBudgetBytes * 0.25),
+			Math.max(
+				0,
+				baseSingleStepTailBudgetBytes -
+					wrapperBytes -
+					Math.floor(baseSingleStepTailBudgetBytes * 0.6),
+			),
+		);
+		const maxReserveTokens = Math.min(
+			Math.floor(baseSingleStepTailBudgetTokens * 0.25),
+			Math.max(
+				0,
+				baseSingleStepTailBudgetTokens -
+					wrapperTokens -
+					Math.floor(baseSingleStepTailBudgetTokens * 0.6),
+			),
+		);
+		if (maxReserveBytes >= 256 && maxReserveTokens >= 128) {
+			reservedSummaryForOversizedTailBytes = Math.min(rawSumBytes, maxReserveBytes);
+			reservedSummaryForOversizedTailTokens = Math.min(rawSumTokens, maxReserveTokens);
+		}
+	}
+	const singleStepTailBudgetBytes = Math.max(
+		1_024,
+		baseSingleStepTailBudgetBytes -
+			(reservedSummaryForOversizedTailBytes > 0
+				? reservedSummaryForOversizedTailBytes + wrapperBytes
+				: 0),
+	);
+	const singleStepTailBudgetTokens = Math.max(
+		512,
+		baseSingleStepTailBudgetTokens -
+			(reservedSummaryForOversizedTailTokens > 0
+				? reservedSummaryForOversizedTailTokens + wrapperTokens
+				: 0),
+	);
 
 	let safeSingleStepTailBlocks: AcpPromptBlock[] = rawTailBlocks;
 	let tailRequiredShrinkInSingleStep = false;
@@ -1090,42 +1453,77 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 	let fallbackSummaryBytes = 0;
 	let fallbackSummaryTokens = 0;
 	let summaryRequiredShrinkInSingleStep = false;
-	if (priorSummaryText && !tailRequiredShrinkInSingleStep) {
-		const rawSummaryBytes = Buffer.byteLength(priorSummaryText, "utf8") + 1;
-		const rawSummaryTokens = estimateStepTokens(priorSummaryText) + 1;
-		const maxFallbackSummaryBytes =
-			historySlice.length > 0
-				? Math.floor(availSingleBeforeSummaryBytes * 0.65)
-				: availSingleBeforeSummaryBytes;
-		const maxFallbackSummaryTokens =
-			historySlice.length > 0
-				? Math.floor(availSingleBeforeSummaryTokens * 0.65)
-				: availSingleBeforeSummaryTokens;
-		if (
-			rawSummaryBytes <= availSingleBeforeSummaryBytes &&
-			rawSummaryTokens <= availSingleBeforeSummaryTokens &&
-			rawSummaryBytes <= maxFallbackSummaryBytes &&
-			rawSummaryTokens <= maxFallbackSummaryTokens
-		) {
-			fallbackSummaryText = priorSummaryText;
-			fallbackSummaryBytes = rawSummaryBytes;
-			fallbackSummaryTokens = rawSummaryTokens;
-		} else if (maxFallbackSummaryBytes >= 512 && maxFallbackSummaryTokens >= 256) {
+	if (effectivePriorSummaryText) {
+		const rawSummaryBytes = Buffer.byteLength(effectivePriorSummaryText, "utf8") + 1;
+		const rawSummaryTokens = estimateStepTokens(effectivePriorSummaryText) + 1;
+		if (tailRequiredShrinkInSingleStep) {
 			summaryRequiredShrinkInSingleStep = true;
-			fallbackSummaryText = truncateTextMiddleToSafeBudget(
-				priorSummaryText,
-				maxFallbackSummaryBytes - 1,
-				maxFallbackSummaryTokens - 1,
-				"\n...[prior summary trimmed in single-step fallback]...\n",
-				0.5,
-			);
-			fallbackSummaryBytes = Buffer.byteLength(fallbackSummaryText, "utf8") + 1;
-			fallbackSummaryTokens = estimateStepTokens(fallbackSummaryText) + 1;
+			const capBytes = Math.min(availSingleBeforeSummaryBytes, reservedSummaryForOversizedTailBytes);
+			const capTokens = Math.min(availSingleBeforeSummaryTokens, reservedSummaryForOversizedTailTokens);
+			if (rawSummaryBytes <= capBytes && rawSummaryTokens <= capTokens) {
+				fallbackSummaryText = effectivePriorSummaryText;
+				fallbackSummaryBytes = rawSummaryBytes;
+				fallbackSummaryTokens = rawSummaryTokens;
+			} else if (capBytes >= 256 && capTokens >= 128) {
+				fallbackSummaryText = truncateTextMiddleToSafeBudget(
+					effectivePriorSummaryText,
+					capBytes - 1,
+					capTokens - 1,
+					"\n...[prior summary trimmed in single-step fallback]...\n",
+					0.5,
+				);
+				fallbackSummaryBytes = Buffer.byteLength(fallbackSummaryText, "utf8") + 1;
+				fallbackSummaryTokens = estimateStepTokens(fallbackSummaryText) + 1;
+			}
 		} else {
-			summaryRequiredShrinkInSingleStep = true;
+			// 先尝试完整装载「摘要 + 全部剩余历史」；预算整体充足时不触发 65% 配额提前裁切摘要；
+			// 预算紧张但满足 256B/128T 最小门槛时保证单调保底不跌破门槛（彻底消除单步预算空洞，P1-10）。
+			const allFitsWithFullSummary =
+				rawSummaryBytes <= availSingleBeforeSummaryBytes &&
+				rawSummaryTokens <= availSingleBeforeSummaryTokens &&
+				canFitAllHistoryWithin(
+					historySlice,
+					availSingleBeforeSummaryBytes - rawSummaryBytes,
+					availSingleBeforeSummaryTokens - rawSummaryTokens,
+				);
+			const maxFallbackSummaryBytes =
+				historySlice.length > 0 && !allFitsWithFullSummary
+					? Math.min(
+							availSingleBeforeSummaryBytes,
+							Math.max(256, Math.floor(availSingleBeforeSummaryBytes * 0.65)),
+						)
+					: availSingleBeforeSummaryBytes;
+			const maxFallbackSummaryTokens =
+				historySlice.length > 0 && !allFitsWithFullSummary
+					? Math.min(
+							availSingleBeforeSummaryTokens,
+							Math.max(128, Math.floor(availSingleBeforeSummaryTokens * 0.65)),
+						)
+					: availSingleBeforeSummaryTokens;
+			if (
+				rawSummaryBytes <= availSingleBeforeSummaryBytes &&
+				rawSummaryTokens <= availSingleBeforeSummaryTokens &&
+				rawSummaryBytes <= maxFallbackSummaryBytes &&
+				rawSummaryTokens <= maxFallbackSummaryTokens
+			) {
+				fallbackSummaryText = effectivePriorSummaryText;
+				fallbackSummaryBytes = rawSummaryBytes;
+				fallbackSummaryTokens = rawSummaryTokens;
+			} else if (maxFallbackSummaryBytes >= 256 && maxFallbackSummaryTokens >= 128) {
+				summaryRequiredShrinkInSingleStep = true;
+				fallbackSummaryText = truncateTextMiddleToSafeBudget(
+					effectivePriorSummaryText,
+					maxFallbackSummaryBytes - 1,
+					maxFallbackSummaryTokens - 1,
+					"\n...[prior summary trimmed in single-step fallback]...\n",
+					0.5,
+				);
+				fallbackSummaryBytes = Buffer.byteLength(fallbackSummaryText, "utf8") + 1;
+				fallbackSummaryTokens = estimateStepTokens(fallbackSummaryText) + 1;
+			} else {
+				summaryRequiredShrinkInSingleStep = true;
+			}
 		}
-	} else if (priorSummaryText && tailRequiredShrinkInSingleStep) {
-		summaryRequiredShrinkInSingleStep = true;
 	}
 
 	const availSingleHistoryBytes = Math.max(0, availSingleBeforeSummaryBytes - fallbackSummaryBytes);
@@ -1194,24 +1592,33 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 	let totalUsedHistoryBytes = 0;
 	let totalUsedHistoryTokens = 0;
 	let omittedMessageCount = 0;
+	let truncatedHistoryEntry = false;
 
 	let preloadSummaryText: string | undefined;
-	if (priorSummaryText && totalHistoryByteBudget >= 512 && totalHistoryTokenBudget >= 256) {
+	if (effectivePriorSummaryText && totalHistoryByteBudget >= 512 && totalHistoryTokenBudget >= 256) {
+		const rawSummaryBytes = Buffer.byteLength(effectivePriorSummaryText, "utf8") + 1;
+		const rawSummaryTokens = estimateStepTokens(effectivePriorSummaryText) + 1;
+		const allFitsInPreloadBudget =
+			rawSummaryBytes <= totalHistoryByteBudget &&
+			rawSummaryTokens <= totalHistoryTokenBudget &&
+			canFitAllHistoryWithin(
+				historySlice,
+				totalHistoryByteBudget - rawSummaryBytes,
+				totalHistoryTokenBudget - rawSummaryTokens,
+			);
 		const summaryCapBytes =
-			historySlice.length > 0
+			historySlice.length > 0 && !allFitsInPreloadBudget
 				? Math.max(512, Math.floor(totalHistoryByteBudget * 0.5))
 				: totalHistoryByteBudget;
 		const summaryCapTokens =
-			historySlice.length > 0
+			historySlice.length > 0 && !allFitsInPreloadBudget
 				? Math.max(256, Math.floor(totalHistoryTokenBudget * 0.5))
 				: totalHistoryTokenBudget;
-		const rawSummaryBytes = Buffer.byteLength(priorSummaryText, "utf8") + 1;
-		const rawSummaryTokens = estimateStepTokens(priorSummaryText) + 1;
 		preloadSummaryText =
 			rawSummaryBytes <= summaryCapBytes && rawSummaryTokens <= summaryCapTokens
-				? priorSummaryText
+				? effectivePriorSummaryText
 				: truncateTextMiddleToSafeBudget(
-						priorSummaryText,
+						effectivePriorSummaryText,
 						summaryCapBytes - 1,
 						summaryCapTokens - 1,
 						"\n...[prior summary truncated to stay within model context budget]...\n",
@@ -1228,11 +1635,18 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 
 		const textSegments: string[] = [];
 		const entryImages: typeof preservedRecentHistoryImages = [];
+		let entryImageTokens = 0;
+		const remainTokensForEntry = Math.max(0, totalHistoryTokenBudget - totalUsedHistoryTokens);
 		for (const block of blocks) {
 			if (block.type === "text") {
 				textSegments.push(block.text);
 			} else if (block.type === "image") {
-				if (preservedRecentHistoryImages.length + entryImages.length < MAX_FRESH_REPLAY_HISTORY_IMAGES) {
+				const imgTokenCost = ESTIMATED_IMAGE_BLOCK_TOKENS + 24;
+				// 历史图片同时受数量上限与总历史 token 预算约束，超出预算时降级为省略占位文本（P1-11）
+				if (
+					preservedRecentHistoryImages.length + entryImages.length < MAX_FRESH_REPLAY_HISTORY_IMAGES &&
+					entryImageTokens + imgTokenCost <= remainTokensForEntry
+				) {
 					entryImages.push({
 						block,
 						source:
@@ -1245,6 +1659,7 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 									}
 								: { kind: "user" },
 					});
+					entryImageTokens += imgTokenCost;
 					textSegments.push(`[attached recent ${block.mimeType} image from history]`);
 				} else {
 					textSegments.push(`[earlier ${block.mimeType} image omitted in replay]`);
@@ -1255,16 +1670,37 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		let entryBytes = Buffer.byteLength(entryText, "utf8") + 1;
 		let entryTokens = estimateStepTokens(entryText) + 1;
 
-		const remainBytes = Math.max(0, totalHistoryByteBudget - totalUsedHistoryBytes);
-		const remainTokens = Math.max(0, totalHistoryTokenBudget - totalUsedHistoryTokens);
+		// 若文本 + 图片合计超出总历史 token 预算，先尝试放弃本条图片保住正文
+		if (
+			entryImages.length > 0 &&
+			totalUsedHistoryTokens + entryTokens + entryImageTokens > totalHistoryTokenBudget
+		) {
+			const downgradedSegments: string[] = [];
+			for (const block of blocks) {
+				if (block.type === "text") {
+					downgradedSegments.push(block.text);
+				} else if (block.type === "image") {
+					downgradedSegments.push(`[earlier ${block.mimeType} image omitted in replay]`);
+				}
+			}
+			entryImages.length = 0;
+			entryImageTokens = 0;
+			entryText = downgradedSegments.join("\n");
+			entryBytes = Buffer.byteLength(entryText, "utf8") + 1;
+			entryTokens = estimateStepTokens(entryText) + 1;
+		}
 
-		// 最近一条就超过历史总预算时，尽量保留其首尾，避免整个最近上下文被丢弃。
+		const remainBytes = Math.max(0, totalHistoryByteBudget - totalUsedHistoryBytes);
+		const remainTokens = Math.max(0, totalHistoryTokenBudget - totalUsedHistoryTokens - entryImageTokens);
+
+		// 最近一条就超过历史总预算时，尽量保留其首尾，并显式标记 truncatedHistoryEntry 供路径 2 识别回退路径 3（P1-11）。
 		if (
 			preloadEntriesReversed.length === 0 &&
 			remainBytes >= 512 &&
 			remainTokens >= 256 &&
 			(entryBytes > remainBytes || entryTokens > remainTokens)
 		) {
+			truncatedHistoryEntry = true;
 			entryText = truncateTextMiddleToSafeBudget(
 				entryText,
 				remainBytes - 1,
@@ -1276,7 +1712,7 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		}
 		if (
 			totalUsedHistoryBytes + entryBytes > totalHistoryByteBudget ||
-			totalUsedHistoryTokens + entryTokens > totalHistoryTokenBudget
+			totalUsedHistoryTokens + entryTokens + entryImageTokens > totalHistoryTokenBudget
 		) {
 			omittedMessageCount = i + 1;
 			break;
@@ -1285,7 +1721,7 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		preloadEntriesReversed.push(entryText);
 		preservedRecentHistoryImages.push(...entryImages);
 		totalUsedHistoryBytes += entryBytes;
-		totalUsedHistoryTokens += entryTokens;
+		totalUsedHistoryTokens += entryTokens + entryImageTokens;
 	}
 
 	const chronologicalEntries = preloadEntriesReversed.reverse();
@@ -1414,33 +1850,35 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 	if (workspaceContextBlock && !workspacePlaced) {
 		finalCandidateBlocks.push({ type: "text", text: workspaceContextBlock });
 	}
-	// 仅在剩余预算充足时附带少量近期历史图片（保留来源标签），绝不挤爆末尾用户提问
+	// 仅在剩余预算充足时按最新优先附带可装下的历史图片子集（保留来源标签），绝不挤爆末尾用户提问（P1-11）
 	if (preservedRecentHistoryImages.length > 0) {
-		const wrappedHistoryImageBlocks: AcpPromptBlock[] = [];
-		for (const item of [...preservedRecentHistoryImages].reverse()) {
-			if (item.source.kind === "toolResult") {
-				wrappedHistoryImageBlocks.push({
-					type: "text",
-					text: formatHistoricalToolImageLabel(
-						item.source.toolName,
-						item.source.toolCallId,
-						item.source.status,
-					),
-				});
-			} else {
-				wrappedHistoryImageBlocks.push({
-					type: "text",
-					text: "[recent user image preserved from history]",
-				});
+		const baseFinalMeasured = measurePromptBlocksSize([...finalCandidateBlocks, ...rawTailBlocks]);
+		let accBytes = baseFinalMeasured.bytes;
+		let accTokens = baseFinalMeasured.tokens;
+		const fittedNewestFirst: AcpPromptBlock[][] = [];
+		for (const item of preservedRecentHistoryImages) {
+			const pair: AcpPromptBlock[] = [
+				item.source.kind === "toolResult"
+					? {
+							type: "text",
+							text: formatHistoricalToolImageLabel(
+								item.source.toolName,
+								item.source.toolCallId,
+								item.source.status,
+							),
+						}
+					: { type: "text", text: "[recent user image preserved from history]" },
+				item.block,
+			];
+			const pairSize = measurePromptBlocksSize(pair);
+			if (accBytes + pairSize.bytes <= maxStepBytes && accTokens + pairSize.tokens <= maxStepTokens) {
+				fittedNewestFirst.push(pair);
+				accBytes += pairSize.bytes;
+				accTokens += pairSize.tokens;
 			}
-			wrappedHistoryImageBlocks.push(item.block);
 		}
-		const tailWithImgs = measurePromptBlocksSize([
-			...wrappedHistoryImageBlocks,
-			...rawTailBlocks,
-		]);
-		if (tailWithImgs.bytes <= maxStepBytes && tailWithImgs.tokens <= maxStepTokens) {
-			finalCandidateBlocks.push(...wrappedHistoryImageBlocks);
+		for (const pair of fittedNewestFirst.reverse()) {
+			finalCandidateBlocks.push(...pair);
 		}
 	}
 	finalCandidateBlocks.push(...rawTailBlocks);
@@ -1457,6 +1895,7 @@ export function buildFreshReplayPlan(options: FreshReplayPlanOptions): FreshRepl
 		finalPromptBlocks: tailPlan.finalPromptBlocks,
 		singleStepFallbackBlocks,
 		omittedMessageCount,
+		...(truncatedHistoryEntry ? { truncatedHistoryEntry: true } : {}),
 	};
 }
 
@@ -1478,21 +1917,62 @@ export function buildFreshReplayPromptBlocks(
 			? MAX_PROJECTED_REPLAY_HISTORY_BYTES
 			: MAX_FRESH_REPLAY_HISTORY_BYTES);
 
-	// 若仅有单轮用户消息，直接原样发送无需包裹检查点标签
+	// 若仅有普通用户消息（且首位不是受保护的 Pi 压缩/分支摘要），直接原样发送无需包裹检查点标签
 	const allUsers = visibleMessages.every((m) => m.role === "user");
-	if (allUsers) {
+	if (allUsers && !(visibleMessages.length >= 2 && extractProtectedLeadingSummary(visibleMessages))) {
 		return convertUserMessagesToPromptBlocks(visibleMessages as UserMessage[]);
 	}
 
 	// 拆分前序历史上下文与末尾最新待响应的消息切片
 	const { historySlice, activeTail } = splitHistoryAndActiveTail(visibleMessages);
+	const protectedSummaryInSingle = extractProtectedLeadingSummary(historySlice);
 	const rawTailBlocks = buildActiveTailBlocks(activeTail);
+	const wrapperOverheadBytes =
+		Buffer.byteLength(REPLAY_CHECKPOINT_HEADER_TEXT, "utf8") +
+		Buffer.byteLength(REPLAY_CHECKPOINT_FOOTER_TEXT, "utf8") +
+		160;
+	const wrapperOverheadTokens =
+		estimateStepTokens(REPLAY_CHECKPOINT_HEADER_TEXT) +
+		estimateStepTokens(REPLAY_CHECKPOINT_FOOTER_TEXT) +
+		64;
 	let safeTailBlocks = rawTailBlocks;
 	let tailShrunk = false;
+	let reservedSummaryForOversizedTailBytes = 0;
+	let reservedSummaryForOversizedTailTokens = 0;
 	if (maxHistoryBytes === undefined) {
 		const rawTailMeasured = measurePromptBlocksSize(rawTailBlocks);
-		const maxTailBytes = Math.max(1_024, SAFE_SINGLE_STEP_MAX_BYTES - 128);
-		const maxTailTokens = Math.max(512, SAFE_SINGLE_STEP_MAX_TOKENS - 64);
+		const baseMaxTailBytes = Math.max(1_024, SAFE_SINGLE_STEP_MAX_BYTES - 128);
+		const baseMaxTailTokens = Math.max(512, SAFE_SINGLE_STEP_MAX_TOKENS - 64);
+		if (protectedSummaryInSingle) {
+			const rawSumBytes = Buffer.byteLength(protectedSummaryInSingle.entryText, "utf8") + 1;
+			const rawSumTokens = estimateStepTokens(protectedSummaryInSingle.entryText) + 1;
+			const maxReserveBytes = Math.min(
+				Math.floor(baseMaxTailBytes * 0.2),
+				Math.max(0, baseMaxTailBytes - wrapperOverheadBytes - Math.floor(SAFE_SINGLE_STEP_MAX_BYTES * 0.6)),
+			);
+			const maxReserveTokens = Math.min(
+				Math.floor(baseMaxTailTokens * 0.2),
+				Math.max(0, baseMaxTailTokens - wrapperOverheadTokens - Math.floor(SAFE_SINGLE_STEP_MAX_TOKENS * 0.6)),
+			);
+			if (maxReserveBytes >= 512 && maxReserveTokens >= 256) {
+				reservedSummaryForOversizedTailBytes = Math.min(rawSumBytes, maxReserveBytes);
+				reservedSummaryForOversizedTailTokens = Math.min(rawSumTokens, maxReserveTokens);
+			}
+		}
+		const maxTailBytes = Math.max(
+			1_024,
+			baseMaxTailBytes -
+				(reservedSummaryForOversizedTailBytes > 0
+					? reservedSummaryForOversizedTailBytes + wrapperOverheadBytes
+					: 0),
+		);
+		const maxTailTokens = Math.max(
+			512,
+			baseMaxTailTokens -
+				(reservedSummaryForOversizedTailTokens > 0
+					? reservedSummaryForOversizedTailTokens + wrapperOverheadTokens
+					: 0),
+		);
 		if (rawTailMeasured.bytes > maxTailBytes || rawTailMeasured.tokens > maxTailTokens) {
 			tailShrunk = true;
 			safeTailBlocks = buildPromptBlocksPreloadPlan(rawTailBlocks, {
@@ -1502,14 +1982,6 @@ export function buildFreshReplayPromptBlocks(
 		}
 	}
 	const tailMeasured = measurePromptBlocksSize(safeTailBlocks);
-	const wrapperOverheadBytes =
-		Buffer.byteLength(REPLAY_CHECKPOINT_HEADER_TEXT, "utf8") +
-		Buffer.byteLength(REPLAY_CHECKPOINT_FOOTER_TEXT, "utf8") +
-		160;
-	const wrapperOverheadTokens =
-		estimateStepTokens(REPLAY_CHECKPOINT_HEADER_TEXT) +
-		estimateStepTokens(REPLAY_CHECKPOINT_FOOTER_TEXT) +
-		64;
 
 	// 未显式指定自定义预算时，自动套用单步双阈值保护（同时严守 42k token 与 110KB 字节线）
 	const effectiveMaxHistoryTokens =
@@ -1526,25 +1998,93 @@ export function buildFreshReplayPromptBlocks(
 
 	const blocks: AcpPromptBlock[] = [];
 
-	if (historySlice.length > 0 && !tailShrunk) {
-		const selected = selectSingleStepReplayHistory(historySlice, cappedHistoryBytes, effectiveMaxHistoryTokens);
-		blocks.push({
-			type: "text",
-			text: REPLAY_CHECKPOINT_HEADER_TEXT,
-		});
+	if (historySlice.length > 0 && (!tailShrunk || protectedSummaryInSingle)) {
+		const protectedSummary = protectedSummaryInSingle;
+		const remainingHistory = tailShrunk
+			? []
+			: protectedSummary
+				? protectedSummary.remainingHistory
+				: historySlice;
+		let preservedSummaryText: string | undefined;
+		let remainingHistoryBytes = cappedHistoryBytes;
+		let remainingHistoryTokens = effectiveMaxHistoryTokens;
 
-		if (selected.omittedCount > 0) {
+		if (protectedSummary) {
+			const rawBytes = Buffer.byteLength(protectedSummary.entryText, "utf8") + 1;
+			const rawTokens = estimateStepTokens(protectedSummary.entryText) + 1;
+			const availSumBytes = tailShrunk
+				? Math.min(cappedHistoryBytes, reservedSummaryForOversizedTailBytes)
+				: cappedHistoryBytes;
+			const availSumTokens = tailShrunk
+				? Math.min(effectiveMaxHistoryTokens, reservedSummaryForOversizedTailTokens)
+				: effectiveMaxHistoryTokens;
+			const allFitsWithFullSummary =
+				!tailShrunk &&
+				rawBytes <= availSumBytes &&
+				rawTokens <= availSumTokens &&
+				canFitAllHistoryWithin(
+					remainingHistory,
+					availSumBytes - rawBytes,
+					Number.isFinite(availSumTokens) ? availSumTokens - rawTokens : Number.POSITIVE_INFINITY,
+				);
+			const maxSummaryBytes =
+				remainingHistory.length > 0 && !allFitsWithFullSummary
+					? Math.min(availSumBytes, Math.max(256, Math.floor(availSumBytes * 0.65)))
+					: availSumBytes;
+			const maxSummaryTokens = Number.isFinite(availSumTokens)
+				? remainingHistory.length > 0 && !allFitsWithFullSummary
+					? Math.min(availSumTokens, Math.max(128, Math.floor(availSumTokens * 0.65)))
+					: availSumTokens
+				: Number.POSITIVE_INFINITY;
+			if (rawBytes <= maxSummaryBytes && rawTokens <= maxSummaryTokens) {
+				preservedSummaryText = protectedSummary.entryText;
+			} else if (maxSummaryBytes >= 256 && maxSummaryTokens >= 128) {
+				preservedSummaryText = truncateTextMiddleToSafeBudget(
+					protectedSummary.entryText,
+					maxSummaryBytes - 1,
+					Number.isFinite(maxSummaryTokens) ? maxSummaryTokens - 1 : Number.MAX_SAFE_INTEGER,
+					"\n...[prior summary trimmed in single-step replay]...\n",
+					0.5,
+				);
+			}
+			if (preservedSummaryText) {
+				remainingHistoryBytes = Math.max(
+					0,
+					cappedHistoryBytes - (Buffer.byteLength(preservedSummaryText, "utf8") + 1),
+				);
+				remainingHistoryTokens = Number.isFinite(effectiveMaxHistoryTokens)
+					? Math.max(0, effectiveMaxHistoryTokens - (estimateStepTokens(preservedSummaryText) + 1))
+					: Number.POSITIVE_INFINITY;
+			}
+		}
+
+		const selected = selectSingleStepReplayHistory(
+			remainingHistory,
+			remainingHistoryBytes,
+			remainingHistoryTokens,
+		);
+		if (preservedSummaryText || selected.blocks.length > 0 || selected.omittedCount > 0) {
 			blocks.push({
 				type: "text",
-				text: `[Note: ${selected.omittedCount} earlier historical messages were omitted to stay within the prompt replay size budget.]`,
+				text: REPLAY_CHECKPOINT_HEADER_TEXT,
+			});
+
+			if (preservedSummaryText) {
+				blocks.push({ type: "text", text: preservedSummaryText });
+			}
+			if (selected.omittedCount > 0) {
+				blocks.push({
+					type: "text",
+					text: `[Note: ${selected.omittedCount} earlier historical messages were omitted to stay within the prompt replay size budget.]`,
+				});
+			}
+			blocks.push(...selected.blocks);
+
+			blocks.push({
+				type: "text",
+				text: REPLAY_CHECKPOINT_FOOTER_TEXT,
 			});
 		}
-		blocks.push(...selected.blocks);
-
-		blocks.push({
-			type: "text",
-			text: REPLAY_CHECKPOINT_FOOTER_TEXT,
-		});
 	}
 
 	blocks.push(...safeTailBlocks);

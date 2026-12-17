@@ -1739,7 +1739,7 @@ describe("ACP Elicitation 表单选择与 AskQuestion 映射", () => {
 					return inputQueue.shift();
 				},
 			},
-		} as unknown as ExtensionContext);
+		} as unknown as ExtensionContext, "sess-elicit-1");
 
 		// 刻意按 Go encoding/json 的字典序（q1, q10, q10_other, q1_other, q2, q2_other, q3_other）传入
 		const res = await broker.handleElicitationRequest({
@@ -1860,9 +1860,10 @@ describe("ACP Elicitation 表单选择与 AskQuestion 映射", () => {
 					return inputResponses.shift();
 				},
 			},
-		} as unknown as ExtensionContext);
+		} as unknown as ExtensionContext, "sess-elicit-2");
 
 		const ok = await broker.handleElicitationRequest({
+			sessionId: "sess-elicit-2",
 			mode: "form",
 			message: "配置确认",
 			requestedSchema: {
@@ -1922,8 +1923,9 @@ describe("ACP Elicitation 表单选择与 AskQuestion 映射", () => {
 					return undefined;
 				},
 			},
-		} as unknown as ExtensionContext);
+		} as unknown as ExtensionContext, "sess-elicit-3");
 		const cancelled = await broker.handleElicitationRequest({
+			sessionId: "sess-elicit-3",
 			mode: "form",
 			message: "The agent has a question.",
 			requestedSchema: {

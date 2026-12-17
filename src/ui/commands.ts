@@ -24,6 +24,8 @@ import type {
 import {
 	ANTIGRAVITY_API_ID,
 	ANTIGRAVITY_PROVIDER_ID,
+	clearLiveCatalogProbeCache,
+	clearObservedModelLimits,
 	isVirtualModelSelection,
 } from "../catalog/model-discovery.ts";
 import {
@@ -668,6 +670,9 @@ async function handleLogoutSubcommand(
 	try {
 		const conn = await processManager.acquire(coordinator.config);
 		await conn.request("auth/logout", {}, { timeoutMs: 10_000 });
+		clearLiveCatalogProbeCache();
+		clearObservedModelLimits();
+		coordinator.setLatestTier(undefined, true);
 		await coordinator.dispose();
 		ctx.ui.notify("已登出 Antigravity 账号。", "info");
 	} catch (error) {

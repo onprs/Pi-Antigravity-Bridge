@@ -1,23 +1,55 @@
 import * as assert from "node:assert/strict";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
+import { runToolCall } from "@earendil-works/pi-agent-core";
 import {
 	normalizeContext,
+	type Api,
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Model,
+	type Tool,
 	type ToolCall,
+	type ToolResultMessage,
 	type UserMessage,
 } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import {
+	createReadTool,
+	type ExtensionAPI,
+	type ExtensionContext,
+	type SessionBeforeCompactEvent,
+	type SessionCompactEvent,
+	type SessionEntry,
+} from "@earendil-works/pi-coding-agent";
+import { computeAgyAuthStateFingerprint } from "../src/acp/auth-state.ts";
 import { AcpProcessManager } from "../src/acp/process-manager.ts";
-import { getObservedCheckpointCeiling } from "../src/catalog/model-discovery.ts";
+import {
+	clearObservedModelLimits,
+	getObservedCheckpointCeiling,
+	getSeedModels,
+	OBSERVED_CHECKPOINT_CEILING_TTL_MS,
+	readCachedCatalog,
+	recordObservedCheckpointCeiling,
+	writeCachedCatalog,
+} from "../src/catalog/model-discovery.ts";
 import { DEFAULT_BRIDGE_CONFIG, type BridgeConfig } from "../src/config.ts";
 import { toExposedMcpToolName } from "../src/mcp/http-mcp-bridge.ts";
-import { estimateStepTokens } from "../src/session/reconcile.ts";
+import {
+	AGY_SESSION_ANCHOR_CUSTOM_TYPE,
+	captureSqliteCheckpoint,
+	encodePlannerResponseStepPayload,
+	encodeUserInputStepPayload,
+	verifyStepInputPersistedBeforeCheckpoint,
+} from "../src/session/checkpoint-sync.ts";
+import {
+	computeStrictCompactionDigest,
+	computeTranscriptDigest,
+	estimateStepTokens,
+} from "../src/session/reconcile.ts";
 import { TurnCoordinator } from "../src/session/turn-coordinator.ts";
 import {
 	AgyTurnMirrorBroker,
@@ -34,11 +66,13 @@ function writeMockAgyExecutable(
 		seedTemplateDbOnNew?: boolean;
 		incompleteFirstDb?: boolean;
 		lazyConversationDb?: boolean;
+		persistRegularSteps?: boolean;
 		extraAvailableModels?: Array<{ modelId: string; name: string }>;
 	},
 ): string {
 	const scriptPath = path.join(dir, "mock-agy.mjs");
 	const seedTemplateDbOnNew = Boolean(options?.seedTemplateDbOnNew);
+	const persistRegularSteps = Boolean(options?.persistRegularSteps);
 	const extraAvailableModelsJson = JSON.stringify(options?.extraAvailableModels ?? []);
 	const scriptSource = `#!/usr/bin/env node
 import * as crypto from "node:crypto";
@@ -50,6 +84,7 @@ import { DatabaseSync } from "node:sqlite";
 
 const mockRootDir = path.dirname(fileURLToPath(import.meta.url));
 const seedTemplateDbOnNew = ${seedTemplateDbOnNew};
+const persistRegularSteps = ${persistRegularSteps};
 const incompleteFirstDb = ${Boolean(options?.incompleteFirstDb)};
 const lazyConversationDb = ${Boolean(options?.lazyConversationDb)};
 const isModeA = !process.argv.some((arg) => arg.startsWith("pi-bridge"));
@@ -644,18 +679,62 @@ rl.on("line", async (line) => {
         ]);
         return Buffer.from([...encV((9 << 3) | 2), ...encV(inner.length), ...inner]);
       };
+      const mkUserInput = (blocks) => {
+        const innerParts = [];
+        const textJoined = (Array.isArray(blocks) ? blocks : [])
+          .filter((b) => b && b.type === "text" && typeof b.text === "string" && b.text.length > 0)
+          .map((b) => b.text)
+          .join("\\n");
+        if (textJoined.length > 0) {
+          const tb = Buffer.from(textJoined, "utf8");
+          innerParts.push(Buffer.concat([Buffer.from([...encV((2 << 3) | 2), ...encV(tb.length)]), tb]));
+        }
+        for (const b of Array.isArray(blocks) ? blocks : []) {
+          if (b && b.type === "image" && typeof b.data === "string" && b.data.length > 0) {
+            const mimeBuf = Buffer.from(b.mimeType || "image/png", "utf8");
+            const rawImg = Buffer.from(b.data, "base64");
+            const mediaInner = Buffer.concat([
+              Buffer.from([...encV((1 << 3) | 2), ...encV(mimeBuf.length)]), mimeBuf,
+              Buffer.from([...encV((2 << 3) | 2), ...encV(rawImg.length)]), rawImg,
+            ]);
+            innerParts.push(Buffer.concat([Buffer.from([...encV((9 << 3) | 2), ...encV(mediaInner.length)]), mediaInner]));
+          }
+        }
+        const f19Inner = Buffer.concat(innerParts);
+        const f19 = Buffer.concat([Buffer.from([...encV((19 << 3) | 2), ...encV(f19Inner.length)]), f19Inner]);
+        return Buffer.concat([
+          Buffer.from([...encV((1 << 3) | 0), ...encV(14), ...encV((4 << 3) | 0), ...encV(3)]),
+          f19
+        ]);
+      };
+      const mkPlannerResp = (txt) => {
+        const tb = Buffer.from(txt, "utf8");
+        const f1 = Buffer.concat([Buffer.from([...encV((1 << 3) | 2), ...encV(tb.length)]), tb]);
+        const f8 = Buffer.concat([Buffer.from([...encV((8 << 3) | 2), ...encV(tb.length)]), tb]);
+        const f20Inner = Buffer.concat([f1, f8]);
+        const f20 = Buffer.concat([Buffer.from([...encV((20 << 3) | 2), ...encV(f20Inner.length)]), f20Inner]);
+        return Buffer.concat([
+          Buffer.from([...encV((1 << 3) | 0), ...encV(15), ...encV((4 << 3) | 0), ...encV(3)]),
+          f20
+        ]);
+      };
       const sumBuf = Buffer.from("<summary>\\nNATIVE_CKPT_SUMMARY_V1: first half solved cleanly.\\n</summary>", "utf8");
       const f5 = Buffer.concat([Buffer.from([...encV((5 << 3) | 2), ...encV(sumBuf.length)]), sumBuf]);
       const ckptPayload = Buffer.concat([Buffer.from([...encV((30 << 3) | 2), ...encV(f5.length)]), f5]);
       const maxRow = db.prepare("SELECT COALESCE(MAX(idx), -1) AS m FROM steps").get();
       const baseIdx = (typeof maxRow?.m === "number" ? maxRow.m : -1) + 1;
-      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 23, 3, ?, ?)").run(
+      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 14, 3, ?, NULL)").run(
         baseIdx,
+        mkUserInput(msg.params?.prompt)
+      );
+      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 23, 3, ?, ?)").run(
+        baseIdx + 1,
         ckptPayload,
         mkUsage(5170, 508830, 4000)
       );
-      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, NULL, ?)").run(
-        baseIdx + 1,
+      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, ?)").run(
+        baseIdx + 2,
+        mkPlannerResp("CHECKPOINT_STEP_DONE"),
         mkUsage(2000, 29500, 500)
       );
       db.close();
@@ -676,6 +755,151 @@ rl.on("line", async (line) => {
         id: msg.id,
         result: { stopReason: "end_turn", usage: { inputTokens: 2000, cachedReadTokens: 29500, outputTokens: 500 } }
       });
+      return;
+    }
+
+    if (lastBlockText === "TRIGGER_MIDTURN_CHECKPOINT_TWO_TOOLS" && sess?.mcpHttp) {
+      sess.inFlightPromptId = msg.id;
+      sess.cancelablePromptId = msg.id;
+      const myPromptId = msg.id;
+      const authHeader = sess.mcpHttp.headers?.[0]?.value || "";
+      const convDir = path.join(mockRootDir, ".gemini", "antigravity-cli", "conversations");
+      fs.mkdirSync(convDir, { recursive: true });
+      const dbPath = path.join(convDir, sessionId + ".db");
+      const db = new DatabaseSync(dbPath);
+      db.exec(\`
+        CREATE TABLE IF NOT EXISTS trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer, trajectory_metadata_blob blob);
+        CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, step_payload blob, metadata blob);
+        CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS executor_metadata (idx integer PRIMARY KEY, data blob);
+        CREATE TABLE IF NOT EXISTS parent_references (idx integer PRIMARY KEY, data blob);
+      \`);
+      const encV = (n) => {
+        const out = [];
+        let v = n;
+        while (v >= 0x80) { out.push((v & 0x7f) | 0x80); v = Math.floor(v / 128); }
+        out.push(v);
+        return out;
+      };
+      const mkUsage = (inp, cacheRead, outp) => {
+        const inner = Buffer.from([
+          ...encV((2 << 3) | 0), ...encV(inp),
+          ...encV((3 << 3) | 0), ...encV(outp),
+          ...encV((5 << 3) | 0), ...encV(cacheRead)
+        ]);
+        return Buffer.from([...encV((9 << 3) | 2), ...encV(inner.length), ...inner]);
+      };
+      const mkUserInput = (blocks) => {
+        const innerParts = [];
+        const textJoined = (Array.isArray(blocks) ? blocks : [])
+          .filter((b) => b && b.type === "text" && typeof b.text === "string" && b.text.length > 0)
+          .map((b) => b.text)
+          .join("\\n");
+        if (textJoined.length > 0) {
+          const tb = Buffer.from(textJoined, "utf8");
+          innerParts.push(Buffer.concat([Buffer.from([...encV((2 << 3) | 2), ...encV(tb.length)]), tb]));
+        }
+        const f19Inner = Buffer.concat(innerParts);
+        const f19 = Buffer.concat([Buffer.from([...encV((19 << 3) | 2), ...encV(f19Inner.length)]), f19Inner]);
+        return Buffer.concat([
+          Buffer.from([...encV((1 << 3) | 0), ...encV(14), ...encV((4 << 3) | 0), ...encV(3)]),
+          f19
+        ]);
+      };
+      const mkPlannerToolStep = () => {
+        const tcId = Buffer.from("midturn_tool_1", "utf8");
+        const tcName = Buffer.from("mcp_pi_tools_read", "utf8");
+        const f1 = Buffer.concat([Buffer.from([...encV((1 << 3) | 2), ...encV(tcId.length)]), tcId]);
+        const f2 = Buffer.concat([Buffer.from([...encV((2 << 3) | 2), ...encV(tcName.length)]), tcName]);
+        const tcInner = Buffer.concat([f1, f2]);
+        const f7 = Buffer.concat([Buffer.from([...encV((7 << 3) | 2), ...encV(tcInner.length)]), tcInner]);
+        const f20 = Buffer.concat([Buffer.from([...encV((20 << 3) | 2), ...encV(f7.length)]), f7]);
+        return Buffer.concat([
+          Buffer.from([...encV((1 << 3) | 0), ...encV(15), ...encV((4 << 3) | 0), ...encV(3)]),
+          f20
+        ]);
+      };
+      const sumBuf = Buffer.from("<summary>\\nMIDTURN_TOOL_CKPT_V1: summarized before tool loop.\\n</summary>", "utf8");
+      const f5 = Buffer.concat([Buffer.from([...encV((5 << 3) | 2), ...encV(sumBuf.length)]), sumBuf]);
+      const ckptPayload = Buffer.concat([Buffer.from([...encV((30 << 3) | 2), ...encV(f5.length)]), f5]);
+      const maxRow = db.prepare("SELECT COALESCE(MAX(idx), -1) AS m FROM steps").get();
+      const baseIdx = (typeof maxRow?.m === "number" ? maxRow.m : -1) + 1;
+      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 14, 3, ?, NULL)").run(
+        baseIdx,
+        mkUserInput(msg.params?.prompt)
+      );
+      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 23, 3, ?, ?)").run(
+        baseIdx + 1,
+        ckptPayload,
+        mkUsage(5170, 508830, 4000)
+      );
+      db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, ?)").run(
+        baseIdx + 2,
+        mkPlannerToolStep(),
+        mkUsage(2000, 29500, 500)
+      );
+      db.close();
+
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "usage_update", used: 32000, size: 512000 } }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "midturn_tool_1", title: "mcp_pi_tools_read" } }
+      });
+      void (async () => {
+        try {
+          const r1 = await fetch(sess.mcpHttp.url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: authHeader },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 881,
+              method: "tools/call",
+              params: { name: "read", arguments: { path: "midturn-step1.ts" }, _meta: { "antigravity.google/root_conversation_id": sessionId } }
+            })
+          }).then((r) => r.json());
+          if (sess.inFlightPromptId !== myPromptId || r1?.result?.isError) {
+            return;
+          }
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "midturn_tool_2", title: "mcp_pi_tools_read" } }
+          });
+          const r2 = await fetch(sess.mcpHttp.url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: authHeader },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 882,
+              method: "tools/call",
+              params: { name: "read", arguments: { path: "midturn-step2.ts" }, _meta: { "antigravity.google/root_conversation_id": sessionId } }
+            })
+          }).then((r) => r.json());
+          if (sess.inFlightPromptId !== myPromptId) {
+            return;
+          }
+          const t2 = r2?.result?.content?.[0]?.text ?? "";
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "MIDTURN_TWO_TOOLS_DONE:" + t2 } } }
+          });
+          sess.inFlightPromptId = undefined;
+          sess.cancelablePromptId = undefined;
+          send({
+            jsonrpc: "2.0",
+            id: myPromptId,
+            result: { stopReason: "end_turn", usage: { inputTokens: 2500, cachedReadTokens: 32000, outputTokens: 400 } }
+          });
+        } catch {
+          // 取消时忽略
+        }
+      })();
       return;
     }
 
@@ -969,8 +1193,76 @@ rl.on("line", async (line) => {
       return;
     }
 
-    if (lastBlockText.startsWith("FOLLOWUP_MSG:") && sess) {
+    const followupTextBlock = persistRegularSteps
+      ? (Array.isArray(prompt) ? prompt : []).find((b) => b?.type === "text" && typeof b.text === "string" && b.text.startsWith("FOLLOWUP_MSG:"))?.text
+      : undefined;
+    const matchedFollowupText = lastBlockText.startsWith("FOLLOWUP_MSG:") ? lastBlockText : followupTextBlock;
+    if (matchedFollowupText && sess) {
       sess.inFlightPromptId = msg.id;
+      const replyText = "Echo -> " + matchedFollowupText;
+      if (persistRegularSteps) {
+        const convDir = path.join(mockRootDir, ".gemini", "antigravity-cli", "conversations");
+        fs.mkdirSync(convDir, { recursive: true });
+        const dbPath = path.join(convDir, sessionId + ".db");
+        const db = new DatabaseSync(dbPath);
+        const encV = (n) => {
+          const out = [];
+          let v = n;
+          while (v >= 0x80) { out.push((v & 0x7f) | 0x80); v = Math.floor(v / 128); }
+          out.push(v);
+          return out;
+        };
+        const mkUserInput = (blocks) => {
+          const innerParts = [];
+          const textJoined = (Array.isArray(blocks) ? blocks : [])
+            .filter((b) => b && b.type === "text" && typeof b.text === "string" && b.text.length > 0)
+            .map((b) => b.text)
+            .join("\\n");
+          if (textJoined.length > 0) {
+            const tb = Buffer.from(textJoined, "utf8");
+            innerParts.push(Buffer.concat([Buffer.from([...encV((2 << 3) | 2), ...encV(tb.length)]), tb]));
+          }
+          for (const b of Array.isArray(blocks) ? blocks : []) {
+            if (b && b.type === "image" && typeof b.data === "string" && b.data.length > 0) {
+              const mimeBuf = Buffer.from(b.mimeType || "image/png", "utf8");
+              const rawImg = Buffer.from(b.data, "base64");
+              const mediaInner = Buffer.concat([
+                Buffer.from([...encV((1 << 3) | 2), ...encV(mimeBuf.length)]), mimeBuf,
+                Buffer.from([...encV((2 << 3) | 2), ...encV(rawImg.length)]), rawImg,
+              ]);
+              innerParts.push(Buffer.concat([Buffer.from([...encV((9 << 3) | 2), ...encV(mediaInner.length)]), mediaInner]));
+            }
+          }
+          const f19Inner = Buffer.concat(innerParts);
+          const f19 = Buffer.concat([Buffer.from([...encV((19 << 3) | 2), ...encV(f19Inner.length)]), f19Inner]);
+          return Buffer.concat([
+            Buffer.from([...encV((1 << 3) | 0), ...encV(14), ...encV((4 << 3) | 0), ...encV(3)]),
+            f19
+          ]);
+        };
+        const mkPlannerResp = (txt) => {
+          const tb = Buffer.from(txt, "utf8");
+          const f1 = Buffer.concat([Buffer.from([...encV((1 << 3) | 2), ...encV(tb.length)]), tb]);
+          const f8 = Buffer.concat([Buffer.from([...encV((8 << 3) | 2), ...encV(tb.length)]), tb]);
+          const f20Inner = Buffer.concat([f1, f8]);
+          const f20 = Buffer.concat([Buffer.from([...encV((20 << 3) | 2), ...encV(f20Inner.length)]), f20Inner]);
+          return Buffer.concat([
+            Buffer.from([...encV((1 << 3) | 0), ...encV(15), ...encV((4 << 3) | 0), ...encV(3)]),
+            f20
+          ]);
+        };
+        const maxRow = db.prepare("SELECT COALESCE(MAX(idx), -1) AS m FROM steps").get();
+        const baseIdx = (typeof maxRow?.m === "number" ? maxRow.m : -1) + 1;
+        db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 14, 3, ?, NULL)").run(
+          baseIdx,
+          mkUserInput(msg.params?.prompt)
+        );
+        db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, 15, 3, ?, NULL)").run(
+          baseIdx + 1,
+          mkPlannerResp(replyText)
+        );
+        db.close();
+      }
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -978,7 +1270,7 @@ rl.on("line", async (line) => {
           sessionId,
           update: {
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "Echo -> " + lastBlockText }
+            content: { type: "text", text: replyText }
           }
         }
       });
@@ -1489,18 +1781,31 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 		const config = { ...DEFAULT_BRIDGE_CONFIG, agyBin: writeMockAgyExecutable(root), geminiDir: path.join(root, ".gemini") };
 		const coordinator = new TurnCoordinator(createStubPiApi(), new AcpProcessManager(), new AgyTurnMirrorBroker(), config);
 		let choice: string | undefined;
-		const run = (id: string) => coordinator.streamSimple(TEST_MODEL, normalizeContext({
-			messages: [{ role: "user", content: "TEST_TOOL_APPROVAL", timestamp: 1 }],
-		}), { sessionId: id }).result();
+		let activePiSessionId = "headless";
+		const run = (id: string) => {
+			activePiSessionId = id;
+			return coordinator.streamSimple(TEST_MODEL, normalizeContext({
+				messages: [{ role: "user", content: "TEST_TOOL_APPROVAL", timestamp: 1 }],
+			}), { sessionId: id }).result();
+		};
 		try {
-			const baseContext = { cwd: root, isProjectTrusted: () => false, sessionManager: { getSessionId: () => "approval" } };
+			const baseContext = { cwd: root, isProjectTrusted: () => false, sessionManager: { getSessionId: () => activePiSessionId } };
 			coordinator.setActiveContext({ ...baseContext, hasUI: false } as unknown as ExtensionContext);
 			const headless = await run("headless");
 			assert.equal(headless.stopReason, "error");
 			assert.match(headless.errorMessage ?? "", /交互模式/);
 
+			let uiSelectCalled = false;
 			coordinator.setActiveContext({
-				...baseContext, hasUI: true, ui: { select: async () => choice, setStatus() {} },
+				...baseContext,
+				hasUI: true,
+				ui: {
+					select: async () => {
+						uiSelectCalled = true;
+						return choice;
+					},
+					setStatus() {},
+				},
 			} as unknown as ExtensionContext);
 			for (const value of ["Deny", "invalid-choice", undefined]) {
 				choice = value;
@@ -1512,6 +1817,18 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			const approved = await run("approved");
 			assert.equal(approved.stopReason, "stop");
 			assert.equal(approved.content.find(block => block.type === "text")?.text, "APPROVED");
+
+			// P1-3 跨会话 UI 归属隔离：前景处于无 AGY ledger 的独立会话 "foreground-other" 时，
+			// 后台会话 "bg-isolated" 发起权限请求绝不得覆写 uiContext 或越界向 "foreground-other" 弹窗
+			uiSelectCalled = false;
+			activePiSessionId = "foreground-other";
+			const bgDenied = await coordinator.streamSimple(
+				TEST_MODEL,
+				normalizeContext({ messages: [{ role: "user", content: "TEST_TOOL_APPROVAL", timestamp: 2 }] }),
+				{ sessionId: "bg-isolated" },
+			).result();
+			assert.equal(bgDenied.stopReason, "error", "P1-3: 后台会话无权借用前景无关会话 UI，应取消权限请求");
+			assert.equal(uiSelectCalled, false, "P1-3: 后台会话绝不得触发属于前景无关会话的 UI select 弹窗");
 		} finally {
 			await coordinator.dispose();
 			fs.rmSync(root, { recursive: true, force: true });
@@ -4340,7 +4657,10 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 
 	it("后端触发 step_type=23 Checkpointer 后：以精确 SQLite 用量为准、动态收窄未知 1M 模型窗口并在被迫重建时复用原生摘要不倒灌旧历史", async () => {
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-ckpt23-"));
-		const binPath = writeMockAgyExecutable(tmpRoot, { seedTemplateDbOnNew: true });
+		const binPath = writeMockAgyExecutable(tmpRoot, {
+			seedTemplateDbOnNew: true,
+			persistRegularSteps: true,
+		});
 		const agentsMdPath = path.join(tmpRoot, "AGENTS.md");
 		fs.writeFileSync(agentsMdPath, "# Workspace rule v1\n");
 
@@ -4539,7 +4859,19 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			if (firstAnchorData) {
 				firstAnchorData.usedTokens = 480_000;
 			}
-			const secondAnchorData = (branchEntries[1] as { data?: { dbCheckpoint?: unknown } }).data;
+			const secondAnchorData = (
+				branchEntries[1] as {
+					data?: {
+						dbCheckpoint?: unknown;
+						backendCheckpoint?: { provenForAutoCompact?: boolean };
+					};
+				}
+			).data;
+			assert.equal(
+				secondAnchorData?.backendCheckpoint?.provenForAutoCompact,
+				true,
+				"P0-A: persistTurnAnchor 必须如实持久化已证明检查点的 provenForAutoCompact: true",
+			);
 			if (secondAnchorData) {
 				delete secondAnchorData.dbCheckpoint;
 			}
@@ -4560,6 +4892,2679 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 			const skipForkStr = JSON.stringify(skipForkPayload);
 			assert.ok(skipForkStr.includes("NATIVE_CKPT_SUMMARY_V1"), "跳过过时/满载压缩前旧分叉后应由路径 3 复用后端原生摘要");
 			assert.ok(!skipForkStr.includes("PRE_CKPT_HUGE_MARKER_AAA"), "跳过旧分叉重建同样不得倒灌压缩前旧历史");
+
+			// 第 4c 轮（P0-A 路径 3 内存 + 落盘双反例）：
+			// 若 provenForAutoCompact 为 false（无论是内存 prevCkpt 还是持久化锚点），路径 3 均绝不得截断丢弃 [0, messageCount) 旧历史
+			await coord.invalidatePiSession("pi-sess-ckpt23");
+			if (secondAnchorData?.backendCheckpoint) {
+				secondAnchorData.backendCheckpoint.provenForAutoCompact = false;
+			}
+			let unprovenBranchPayload: unknown;
+			const a4c = await coord
+				.streamSimple(
+					futureModel,
+					makeCtx("Workspace rule v1", [u1, a1, u2, a2, u2b, a2b, u3, a3, u4]),
+					{
+						sessionId: "pi-sess-ckpt23",
+						onPayload: (payload) => {
+							unprovenBranchPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(a4c.stopReason, "stop");
+			const unprovenBranchStr = JSON.stringify(unprovenBranchPayload);
+			assert.ok(
+				!unprovenBranchStr.includes("NATIVE_CKPT_SUMMARY_V1"),
+				"P0-A: 落盘锚点 provenForAutoCompact=false 时路径 3 绝不得复用旧摘要截断历史",
+			);
+			assert.ok(
+				unprovenBranchStr.includes("PRE_CKPT_HUGE_MARKER_AAA"),
+				"P0-A: 拒绝未证明摘要后应常规重放完整历史，不得静默丢弃前序消息",
+			);
+
+			// 内存 prevCkpt 同样受 provenForAutoCompact === true 约束：向当前活跃 ledger 注入 strictDigest 匹配但 provenForAutoCompact=false 的检查点，
+			// 修改 AGENTS.md 迫使路径 3 重建时同样绝不得截断历史
+			const activeLedgerForP0A = (
+				coord as unknown as {
+					ledgers: Map<string, { backendCheckpoint?: Record<string, unknown> }>;
+				}
+			).ledgers.get("pi-sess-ckpt23");
+			assert.ok(activeLedgerForP0A);
+			activeLedgerForP0A!.backendCheckpoint = {
+				agySessionId: a2.responseId,
+				stepIdx: (branchEntries[1] as { data?: { backendCheckpoint?: { stepIdx: number } } }).data!.backendCheckpoint!.stepIdx,
+				messageCount: 3,
+				transcriptDigest: computeTranscriptDigest([u1, a1, u2]),
+				strictDigest: computeStrictCompactionDigest([u1, a1, u2]),
+				summary: "<summary>\nNATIVE_CKPT_SUMMARY_V1: memory unproven\n</summary>",
+				provenForAutoCompact: false,
+			};
+			fs.writeFileSync(agentsMdPath, "# Workspace rule v3\nForce memory prevCkpt path 3 check.\n");
+			let unprovenMemPayload: unknown;
+			const a4d = await coord
+				.streamSimple(
+					futureModel,
+					makeCtx("Workspace rule v3", [u1, a1, u2, a2, u2b, a2b, u3, a3, u4]),
+					{
+						sessionId: "pi-sess-ckpt23",
+						onPayload: (payload) => {
+							unprovenMemPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(a4d.stopReason, "stop");
+			const unprovenMemStr = JSON.stringify(unprovenMemPayload);
+			assert.ok(
+				!unprovenMemStr.includes("NATIVE_CKPT_SUMMARY_V1"),
+				"P0-A: 内存 prevCkpt 的 provenForAutoCompact=false 时路径 3 同样绝不得复用旧摘要截断历史",
+			);
+			assert.ok(
+				unprovenMemStr.includes("PRE_CKPT_HUGE_MARKER_AAA"),
+				"P0-A: 拒绝内存未证明 prevCkpt 后必须保留常规历史重放",
+			);
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("高水位锚点(400k/512k)末尾为 toolResult 时走路径 2 分叉复用原轨迹，且热会话中断后无 trailingUsers 仍可原地补发续跑", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-tooltail-fork-"));
+		const binPath = writeMockAgyExecutable(tmpRoot, { seedTemplateDbOnNew: true });
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "pi-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const branchEntries: SessionEntry[] = [];
+		const trackingPi = {
+			...createStubPiApi(),
+			appendEntry(customType: string, data: unknown) {
+				branchEntries.push({
+					type: "custom",
+					id: `e-${branchEntries.length + 1}`,
+					parentId: branchEntries.length > 0 ? branchEntries[branchEntries.length - 1].id : null,
+					timestamp: new Date().toISOString(),
+					customType,
+					data,
+				} as SessionEntry);
+			},
+		} as unknown as ExtensionAPI;
+
+		const coord = new TurnCoordinator(
+			trackingPi,
+			new AcpProcessManager(),
+			new AgyTurnMirrorBroker(),
+			cfg,
+		);
+		const tools = [
+			{
+				name: "read",
+				description: "read file",
+				parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+			},
+			{
+				name: "bash",
+				description: "run cmd",
+				parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] },
+			},
+		];
+		coord.setActiveContext({
+			cwd: tmpRoot,
+			hasUI: false,
+			isProjectTrusted: () => true,
+			model: TEST_MODEL,
+			sessionManager: {
+				getSessionId: () => "pi-sess-tooltail",
+				getBranch: () => branchEntries,
+			},
+			ui: { setStatus() {}, notify() {} },
+		} as unknown as ExtensionContext);
+
+		try {
+			// 1. 建立正常基线、向模拟会话库写入首轮已落盘 steps，并落盘高水位锚点（400,000 / 512k ≈ 78%，旧版 0.72 门槛会直接放弃分叉）
+			const u1: UserMessage = { role: "user", content: "FOLLOWUP_MSG:EARLY_ANCHOR_SECRET_881", timestamp: 1 };
+			const a1 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [u1] }), {
+					sessionId: "pi-sess-tooltail",
+				})
+				.result();
+			assert.equal(a1.stopReason, "stop");
+			const seededDb = new DatabaseSync(
+				path.join(tmpRoot, ".gemini", "antigravity-cli", "conversations", `${a1.responseId}.db`),
+			);
+			try {
+				seededDb
+					.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?)")
+					.run(Buffer.from("EARLY_ANCHOR_SECRET_881"), Buffer.from("Echo -> FOLLOWUP_MSG:EARLY_ANCHOR_SECRET_881"));
+			} finally {
+				seededDb.close();
+			}
+			await coord.persistTurnAnchor([u1, a1], "pi-sess-tooltail");
+			const anchorData = (
+				branchEntries[branchEntries.length - 1] as {
+					data?: { usedTokens?: number; dbCheckpoint?: unknown };
+				}
+			).data;
+			assert.ok(anchorData?.dbCheckpoint, "落盘锚点应包含有效 dbCheckpoint");
+			anchorData.usedTokens = 400_000;
+
+			// 2. 模拟虚拟路由/进程切换导致无内存热会话，且切回 AGY 时末尾停在 toolResult（无 trailingUsers）
+			await coord.invalidatePiSession("pi-sess-tooltail");
+			const u2: UserMessage = { role: "user", content: "执行工具然后外部模型报错切回", timestamp: 2 };
+			const aTool: AssistantMessage = {
+				...a1,
+				content: [{ type: "toolCall", id: "call_vr_1", name: "read", arguments: { path: "README.md" } }],
+				stopReason: "toolUse",
+				timestamp: 3,
+			};
+			const trTool = {
+				role: "toolResult" as const,
+				toolCallId: "call_vr_1",
+				toolName: "read",
+				content: [{ type: "text" as const, text: "TOOL_TAIL_RESULT_CONTENT_772" }],
+				isError: false,
+				timestamp: 4,
+			};
+			let forkPayload: unknown;
+			const aResumed = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({ tools, messages: [u1, a1, u2, aTool, trTool] }),
+					{
+						sessionId: "pi-sess-tooltail",
+						onPayload: (payload) => {
+							forkPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(aResumed.stopReason, "toolUse");
+			const forkPayloadStr = JSON.stringify(forkPayload);
+			assert.ok(
+				!forkPayloadStr.includes("EARLY_ANCHOR_SECRET_881"),
+				`末尾为 toolResult 且锚点 400k(78%) 时应走路径 2 分叉复用原轨迹，而不应全量重放锚点前历史，实际=${forkPayloadStr}`,
+			);
+			assert.ok(
+				forkPayloadStr.includes("TOOL_TAIL_RESULT_CONTENT_772"),
+				"路径 2 分叉后应携带增量 toolResult 续接",
+			);
+			coord.cancelActiveTurnForPiSession("pi-sess-tooltail");
+
+			// 3. 热会话中工具调用期间中断，后续直接携带已完成 toolResult（无新 user 消息）续跑应原地复用同一热会话
+			const s2 = "pi-sess-tooltail-hot";
+			const hu0: UserMessage = { role: "user", content: "FOLLOWUP_MSG:热会话基线", timestamp: 10 };
+			const ha0 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [hu0] }), { sessionId: s2 })
+				.result();
+			const hotAgyId = ha0.responseId!;
+
+			const hu1: UserMessage = { role: "user", content: "TRIGGER_ABORT_DURING_CONCURRENT_MCP", timestamp: 11 };
+			const hStep = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [hu0, ha0, hu1] }), { sessionId: s2 })
+				.result();
+			assert.equal(hStep.stopReason, "toolUse");
+			const calls = hStep.content.filter((c): c is ToolCall => c.type === "toolCall");
+			const readCall = calls.find((c) => c.name === "read")!;
+			const bashCall = calls.find((c) => c.name === "bash")!;
+
+			coord.cancelActiveTurnForPiSession(s2);
+
+			const okRead = {
+				role: "toolResult" as const,
+				toolCallId: readCall.id,
+				toolName: "read",
+				content: [{ type: "text" as const, text: "HOT_RETRY_READ_OK_553" }],
+				isError: false,
+				timestamp: 12,
+			};
+			const okBash = {
+				role: "toolResult" as const,
+				toolCallId: bashCall.id,
+				toolName: "bash",
+				content: [{ type: "text" as const, text: "HOT_RETRY_BASH_OK_554" }],
+				isError: false,
+				timestamp: 13,
+			};
+			let hotRetryPayload: unknown;
+			const hContinued = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({ tools, messages: [hu0, ha0, hu1, hStep, okRead, okBash] }),
+					{
+						sessionId: s2,
+						onPayload: (payload) => {
+							hotRetryPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(hContinued.stopReason, "toolUse");
+			assert.equal(hContinued.responseId, hotAgyId, "仅含已完成 toolResult 续跑时应原地复用同一热会话");
+			assert.ok(JSON.stringify(hotRetryPayload).includes("HOT_RETRY_READ_OK_553"));
+			assert.ok(JSON.stringify(hotRetryPayload).includes("HOT_RETRY_BASH_OK_554"));
+			coord.cancelActiveTurnForPiSession(s2);
+
+			// 4. P1-8 并发工具结果完整性与失败区分：
+			// 4a) 并发双工具仅返回 1 个结果（无 trailingUsers）-> 绝不静默原地续跑漏掉第 2 个调用，应退回重建全量重放
+			const s3 = "pi-sess-tooltail-incomplete";
+			const u3a: UserMessage = { role: "user", content: "FOLLOWUP_MSG:并发完整性基线", timestamp: 20 };
+			const a3a = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [u3a] }), { sessionId: s3 })
+				.result();
+			const s3AgyId = a3a.responseId!;
+			const u3b: UserMessage = { role: "user", content: "TRIGGER_ABORT_DURING_CONCURRENT_MCP", timestamp: 21 };
+			const s3ToolStep = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [u3a, a3a, u3b] }), { sessionId: s3 })
+				.result();
+			const s3Calls = s3ToolStep.content.filter((c): c is ToolCall => c.type === "toolCall");
+			const s3Read = s3Calls.find((c) => c.name === "read")!;
+			const s3Bash = s3Calls.find((c) => c.name === "bash")!;
+			coord.cancelActiveTurnForPiSession(s3);
+
+			const onlyOneResult = {
+				role: "toolResult" as const,
+				toolCallId: s3Read.id,
+				toolName: "read",
+				content: [{ type: "text" as const, text: "ONLY_ONE_CONCURRENT_RES" }],
+				isError: false,
+				timestamp: 22,
+			};
+			const incompleteRes = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({ tools, messages: [u3a, a3a, u3b, s3ToolStep, onlyOneResult] }),
+					{ sessionId: s3 },
+				)
+				.result();
+			assert.notEqual(
+				incompleteRes.responseId,
+				s3AgyId,
+				"并发双调用仅返回一个工具结果且无新用户追问时，不得原地复用热会话丢弃缺失调用",
+			);
+			coord.cancelActiveTurnForPiSession(s3);
+
+			// 4b) 并发双工具一个成功、一个真实执行失败（非用户取消）-> 原地续跑且同时保留两个结果及真实失败原因
+			const s4 = "pi-sess-tooltail-real-error";
+			const u4a: UserMessage = { role: "user", content: "FOLLOWUP_MSG:真实错误保留基线", timestamp: 30 };
+			const a4a = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [u4a] }), { sessionId: s4 })
+				.result();
+			const s4AgyId = a4a.responseId!;
+			const u4b: UserMessage = { role: "user", content: "TRIGGER_ABORT_DURING_CONCURRENT_MCP", timestamp: 31 };
+			const s4ToolStep = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [u4a, a4a, u4b] }), { sessionId: s4 })
+				.result();
+			const s4Calls = s4ToolStep.content.filter((c): c is ToolCall => c.type === "toolCall");
+			const s4Read = s4Calls.find((c) => c.name === "read")!;
+			const s4Bash = s4Calls.find((c) => c.name === "bash")!;
+			coord.cancelActiveTurnForPiSession(s4);
+
+			let realErrPayload: unknown;
+			const realErrRes = await coord
+				.streamSimple(
+					TEST_MODEL,
+					normalizeContext({
+						tools,
+						messages: [
+							u4a,
+							a4a,
+							u4b,
+							s4ToolStep,
+							{
+								role: "toolResult",
+								toolCallId: s4Read.id,
+								toolName: "read",
+								content: [{ type: "text", text: "READ_OK_FOR_ERR_PAIR" }],
+								isError: false,
+								timestamp: 32,
+							},
+							{
+								role: "toolResult",
+								toolCallId: s4Bash.id,
+								toolName: "bash",
+								content: [{ type: "text", text: "ENOENT: command target missing" }],
+								isError: true,
+								timestamp: 33,
+							},
+						],
+					}),
+					{
+						sessionId: s4,
+						onPayload: (payload) => {
+							realErrPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(realErrRes.responseId, s4AgyId, "并发双调用均已完结（含真实执行错误）时应原地续跑");
+			const realErrPayloadStr = JSON.stringify(realErrPayload);
+			assert.ok(realErrPayloadStr.includes("READ_OK_FOR_ERR_PAIR"));
+			assert.ok(
+				realErrPayloadStr.includes("ENOENT: command target missing"),
+				"并发工具中的真实执行失败原因必须完整补发给模型",
+			);
+			assert.ok(realErrPayloadStr.includes('status=\\"error\\"') || realErrPayloadStr.includes('status="error"'));
+			coord.cancelActiveTurnForPiSession(s4);
+
+			// 5. P1-10 路径 2 分叉总预算核算：80k 模型（gpt-oss-120b-medium）、50k 锚点（18k 余量）+ 120k 字符超大工具结果 -> 必须跳过分叉改走路径 3
+			const smallWindowModel: Model<Api> = {
+				...TEST_MODEL,
+				id: "gpt-oss-120b-medium",
+				name: "GPT-OSS 120B (Medium)",
+				contextWindow: 80_000,
+			};
+			const s5 = "pi-sess-fork-budget-overflow";
+			const s5BranchEntries: SessionEntry[] = [];
+			const s5Pi = {
+				...createStubPiApi(),
+				appendEntry(customType: string, data: unknown) {
+					s5BranchEntries.push({
+						type: "custom",
+						id: `s5-entry-${s5BranchEntries.length + 1}`,
+						parentId: null,
+						timestamp: new Date().toISOString(),
+						customType,
+						data,
+					} as unknown as SessionEntry);
+				},
+			} as unknown as ExtensionAPI;
+			const coordSmall = new TurnCoordinator(
+				s5Pi,
+				new AcpProcessManager(),
+				new AgyTurnMirrorBroker(),
+				cfg,
+			);
+			coordSmall.setActiveContext({
+				cwd: tmpRoot,
+				hasUI: false,
+				isProjectTrusted: () => true,
+				model: smallWindowModel,
+				sessionManager: {
+					getSessionId: () => s5,
+					getBranch: () => s5BranchEntries,
+				},
+				ui: { setStatus() {}, notify() {} },
+			} as unknown as ExtensionContext);
+			try {
+				const su1: UserMessage = { role: "user", content: "FOLLOWUP_MSG:SMALL_WIN_ANCHOR_MARKER_88", timestamp: 40 };
+				const sa1 = await coordSmall
+					.streamSimple(smallWindowModel, normalizeContext({ tools, messages: [su1] }), { sessionId: s5 })
+					.result();
+				const dbPathS5 = path.join(cfg.geminiDir, "antigravity-cli", "conversations", `${sa1.responseId!}.db`);
+				if (fs.existsSync(dbPathS5)) {
+					const dbS5 = new DatabaseSync(dbPathS5);
+					dbS5.prepare("INSERT OR IGNORE INTO steps (idx, step_type, status, step_payload) VALUES (1, 15, 3, ?)").run(Buffer.from("ok"));
+					dbS5.close();
+				}
+				await coordSmall.persistTurnAnchor([su1, sa1], s5);
+				const s5Anchor = (s5BranchEntries[s5BranchEntries.length - 1] as { data?: { usedTokens?: number } }).data;
+				assert.ok(s5Anchor);
+				s5Anchor.usedTokens = 50_000;
+
+				await coordSmall.invalidatePiSession(s5);
+				const hugeToolResult: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: "tc-huge-120k",
+					toolName: "read",
+					content: [{ type: "text", text: `HUGE_RESULT_HEAD_${"0123456789abcdef".repeat(7_500)}_HUGE_RESULT_TAIL` }],
+					isError: false,
+					timestamp: 43,
+				};
+				const s5ToolAsst: AssistantMessage = {
+					role: "assistant",
+					api: "antigravity-acp",
+					provider: "antigravity",
+					model: smallWindowModel.id,
+					content: [{ type: "toolCall", id: "tc-huge-120k", name: "read", arguments: { path: "big.log" } }],
+					usage: sa1.usage,
+					stopReason: "toolUse",
+					timestamp: 42,
+				};
+				let overflowFallbackPayload: unknown;
+				const s5Res = await coordSmall
+					.streamSimple(
+						smallWindowModel,
+						normalizeContext({
+							tools,
+							messages: [
+								su1,
+								sa1,
+								{ role: "user", content: "读大文件", timestamp: 41 },
+								s5ToolAsst,
+								hugeToolResult,
+							],
+						}),
+						{
+							sessionId: s5,
+							onPayload: (payload) => {
+								overflowFallbackPayload = payload;
+							},
+						},
+					)
+					.result();
+				const s5PayloadStr = JSON.stringify(overflowFallbackPayload);
+				assert.ok(
+					s5PayloadStr.includes("SMALL_WIN_ANCHOR_MARKER_88"),
+					`80k 窗口 50k 锚点(18k 余量)遭遇 120k 工具结果时，路径 2 必须跳过分叉改走路径 3 重建（完整重放包含首轮锚点标记），实际=${s5PayloadStr.slice(0, 400)}`,
+				);
+				assert.notEqual(s5Res.responseId, sa1.responseId);
+
+				// P1-7: 锚点缺失 usedTokens（undefined）时遭遇超长增量（> 80k 窗口）同样必须触发保守预算保护，跳过路径 2 分叉改走路径 3 重建
+				delete s5Anchor.usedTokens;
+				await coordSmall.invalidatePiSession(s5);
+				let unknownUsedFallbackPayload: unknown;
+				const s5UnknownUsedRes = await coordSmall
+					.streamSimple(
+						smallWindowModel,
+						normalizeContext({
+							tools,
+							messages: [
+								su1,
+								sa1,
+								{ role: "user", content: "读超大未知水位文件", timestamp: 44 },
+								s5ToolAsst,
+								{
+									...hugeToolResult,
+									content: [
+										{
+											type: "text",
+											text: `UNKNOWN_USED_HUGE_HEAD_${"0123456789abcdef".repeat(22_000)}_UNKNOWN_USED_HUGE_TAIL`,
+										},
+									],
+								},
+							],
+						}),
+						{
+							sessionId: s5,
+							onPayload: (payload) => {
+								unknownUsedFallbackPayload = payload;
+							},
+						},
+					)
+					.result();
+				const unknownUsedPayloadStr = JSON.stringify(unknownUsedFallbackPayload);
+				assert.ok(
+					unknownUsedPayloadStr.includes("SMALL_WIN_ANCHOR_MARKER_88"),
+					`P1-7: 缺失 usedTokens 的 80k 锚点遭遇超长增量时必须跳过分叉改走路径 3 全量重建，实际=${unknownUsedPayloadStr.slice(0, 400)}`,
+				);
+				assert.notEqual(s5UnknownUsedRes.responseId, sa1.responseId);
+			} finally {
+				await coordSmall.dispose();
+			}
+		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("AGY 原生 step_type=23 Checkpointer 与 Pi 自动压缩双端竞态协同：P0-1 可信覆盖证明、P0-2 严格摘要与真虚拟路由归属、P1-1 真实活跃工具循环、P1-2 轮询与确认竞态、P1-3 取消识别、P1-6 跨重启防重及 P2-4 TTL 自动扩容", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-dual-compact-"));
+		const binPath = writeMockAgyExecutable(tmpRoot, { seedTemplateDbOnNew: true });
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "pi-tools",
+			agyBin: binPath,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const branchEntries: SessionEntry[] = [];
+		const stubPi = {
+			...createStubPiApi(),
+			appendEntry(customType: string, data: unknown) {
+				branchEntries.push({
+					type: "custom",
+					id: `anchor-${branchEntries.length + 1}`,
+					parentId: null,
+					timestamp: new Date().toISOString(),
+					customType,
+					data,
+				} as unknown as SessionEntry);
+			},
+		} as unknown as ExtensionAPI;
+		const coord = new TurnCoordinator(
+			stubPi,
+			new AcpProcessManager(),
+			new AgyTurnMirrorBroker(),
+			cfg,
+		);
+		let projectedEntries: Array<{
+			sourceEntry: { id: string; type: string };
+			messages: Array<UserMessage | AssistantMessage | ToolResultMessage>;
+		}> = [];
+		const buildProjection = () => ({
+			entries: projectedEntries,
+			messages: projectedEntries.flatMap((pe) => pe.messages),
+		});
+		const runtimeModel: Model<Api> = { ...TEST_MODEL, contextWindow: 512_000 };
+		const activeCtx = {
+			cwd: tmpRoot,
+			hasUI: false,
+			isProjectTrusted: () => true,
+			model: runtimeModel,
+			sessionManager: {
+				getSessionId: () => "pi-sess-dual-compact",
+				getBranch: () => branchEntries,
+				buildSessionProjection: buildProjection,
+			},
+			ui: { setStatus() {}, notify() {} },
+		} as unknown as ExtensionContext;
+		coord.setActiveContext(activeCtx);
+
+		const makeAutoCompactEvent = (
+			firstKeptEntryId: string,
+			tokensBefore = 512_000,
+			reason: "threshold" | "overflow" | "manual" = "threshold",
+			signal?: AbortSignal,
+		): SessionBeforeCompactEvent =>
+			({
+				type: "session_before_compact",
+				reason,
+				willRetry: false,
+				branchEntries,
+				preparation: {
+					firstKeptEntryId,
+					tokensBefore,
+					messagesToSummarize: [],
+					turnPrefixMessages: [],
+					isSplitTurn: false,
+					fileOps: { read: new Set<string>(), written: new Set<string>(), edited: new Set<string>() },
+				},
+				signal: signal ?? new AbortController().signal,
+			}) as unknown as SessionBeforeCompactEvent;
+
+		const encVarint = (n: number): number[] => {
+			const out: number[] = [];
+			let v = n;
+			while (v >= 0x80) {
+				out.push((v & 0x7f) | 0x80);
+				v = Math.floor(v / 128);
+			}
+			out.push(v);
+			return out;
+		};
+		const encodeCheckpointPayload = (summaryText: string): Buffer => {
+			const sumBuf = Buffer.from(summaryText, "utf8");
+			const f5 = Buffer.concat([Buffer.from([...encVarint((5 << 3) | 2), ...encVarint(sumBuf.length)]), sumBuf]);
+			return Buffer.concat([Buffer.from([...encVarint((30 << 3) | 2), ...encVarint(f5.length)]), f5]);
+		};
+
+		type InternalLedger = {
+			agySessionId: string;
+			usedTokens?: number;
+			syncedMessageCount: number;
+			syncedTranscriptDigest: string;
+			syncedStrictDigest?: string;
+			lastObservedCheckpointStepIdx: number;
+			lastSyncedToPiCheckpointStepIdx?: number;
+			backendCheckpoint?: {
+				agySessionId: string;
+				stepIdx: number;
+				messageCount: number;
+				transcriptDigest: string;
+				strictDigest?: string;
+				summary?: string;
+				provenForAutoCompact?: boolean;
+			};
+			failedTurnSyncedPrefix?: {
+				messageCount: number;
+				transcriptDigest: string;
+				strictDigest?: string;
+				lastAssistantToolCallIds?: string[];
+			};
+			inTurnSyncedPrefix?: {
+				messageCount: number;
+				transcriptDigest: string;
+				strictDigest?: string;
+				lastAssistantToolCallIds?: string[];
+			};
+			lastStepContext?: {
+				preStepMaxStepIdx: number;
+				preTurnSyncedCount: number;
+				inputMessageCount: number;
+				inputTranscriptDigest: string;
+				inputStrictDigest: string;
+			};
+			verifiedStepBoundaries: Array<{
+				maxStepIdx: number;
+				messageCount: number;
+				transcriptDigest: string;
+				strictDigest: string;
+			}>;
+		};
+
+		const getLedger = (sessionKey = "pi-sess-dual-compact"): InternalLedger => {
+			const l = (coord as unknown as { ledgers: Map<string, InternalLedger> }).ledgers.get(sessionKey);
+			assert.ok(l, `expected ledger for ${sessionKey}`);
+			return l;
+		};
+
+		const hostTools: Tool[] = [
+			{
+				name: "read",
+				description: "Read file",
+				parameters: {
+					type: "object",
+					properties: { path: { type: "string" } },
+					required: ["path"],
+				} as unknown as Tool["parameters"],
+			},
+		];
+
+		try {
+			clearObservedModelLimits();
+
+			// 1. 第 1 轮触发 AGY 原生 step_type=23 Checkpointer（摘要 NATIVE_CKPT_SUMMARY_V1，输入前缀仅覆盖 u1）
+			const u1: UserMessage = { role: "user", content: "TRIGGER_NATIVE_CHECKPOINT_CYCLE", timestamp: 1 };
+			const a1 = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [u1] }), {
+					sessionId: "pi-sess-dual-compact",
+				})
+				.result();
+			assert.equal(a1.stopReason, "stop");
+			const originalAgySessionId = a1.responseId!;
+
+			// 2. P0-1 覆盖范围真隔离测试：连续走完第 2 轮使 4 条消息 [u1, a1, uExtra, aExtra] 全部真实同步到同一 ledger，
+			//    使 allVisible.length === ledger.syncedMessageCount 且 strictDigest 完全匹配，但 ckpt 仅覆盖前 1 条；
+			//    准备丢弃前 3 条（e-a2 起保留）时唯一因 ckpt.messageCount < discardedCount 被拒绝；
+			//    对照仅丢弃前 1 条（e-a1 起保留）时立即通过！
+			const uExtra: UserMessage = { role: "user", content: "FOLLOWUP_MSG:第2轮同步消息", timestamp: 10 };
+			const aExtra = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [u1, a1, uExtra] }), {
+					sessionId: "pi-sess-dual-compact",
+				})
+				.result();
+			assert.equal(aExtra.responseId, originalAgySessionId);
+			projectedEntries = [
+				{ sourceEntry: { id: "e-u1", type: "message" }, messages: [u1] },
+				{ sourceEntry: { id: "e-a1", type: "message" }, messages: [a1] },
+				{ sourceEntry: { id: "e-u2", type: "message" }, messages: [uExtra] },
+				{ sourceEntry: { id: "e-a2", type: "message" }, messages: [aExtra] },
+			];
+			const ledger1 = getLedger();
+			assert.equal(ledger1.syncedMessageCount, 4, "前置校验：4 条消息必须全部处于已同步状态以隔离覆盖范围条件");
+			assert.equal(ledger1.backendCheckpoint?.messageCount, 1, "前置校验：原生检查点仅覆盖第 1 轮输入 u1");
+			const rejectedByCoverageOnly = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("e-a2"),
+				activeCtx,
+			);
+			assert.equal(
+				rejectedByCoverageOnly,
+				undefined,
+				"P0-1: 全部 4 条消息均已同步，但检查点仅覆盖 1 条 < Pi 丢弃 3 条时必须被覆盖边界单独拦截",
+			);
+			// 同 4 消息状态下的正向对照：仅丢弃第 1 条（e-a1 起保留，discardedCount=1 <= ckpt.messageCount=1）必须立即通过，严格证明上述拒绝仅因覆盖范围不足
+			const acceptedSame4MsgControl = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("e-a1"),
+				activeCtx,
+			);
+			assert.ok(
+				acceptedSame4MsgControl?.compaction?.summary.includes("NATIVE_CKPT_SUMMARY_V1"),
+				"P0-1 正向对照: 同一 4 条已同步投影仅丢弃第 1 条（覆盖充足）时必须通过",
+			);
+			coord.handleSessionCompactFailed(activeCtx);
+
+			// 3. P0-1 独立反例 B（保留真实自然产生的 verifiedStepBoundaries，绝不手清！）：
+			//    第 2/3 轮未新增 SQLite step 时，陈旧消费水位 idx=1 绝不得被连续绑定给 4/6 条消息；
+			//    在 DB idx=2 放入旧检查点 + idx=3 放入新用户输入，Pi 已同步 6 条并准备丢弃前 4 条 -> 必须严格拒绝！
+			const u3Sync: UserMessage = { role: "user", content: "FOLLOWUP_MSG:第3轮同步消息", timestamp: 12 };
+			const a3Sync = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [u1, a1, uExtra, aExtra, u3Sync] }), {
+					sessionId: "pi-sess-dual-compact",
+				})
+				.result();
+			assert.equal(a3Sync.responseId, originalAgySessionId);
+			assert.equal(
+				ledger1.verifiedStepBoundaries.some((b) => b.messageCount > 2),
+				false,
+				`P0-1 反例 B: 未新增 SQLite step 时，旧消费水位绝不得绑定给 4/6 条消息，实际=${JSON.stringify(ledger1.verifiedStepBoundaries.map((b) => [b.maxStepIdx, b.messageCount]))}`,
+			);
+			const sixMsgs = [u1, a1, uExtra, aExtra, u3Sync, a3Sync];
+			projectedEntries = [
+				{ sourceEntry: { id: "e-u1", type: "message" }, messages: [u1] },
+				{ sourceEntry: { id: "e-a1", type: "message" }, messages: [a1] },
+				{ sourceEntry: { id: "e-u2", type: "message" }, messages: [uExtra] },
+				{ sourceEntry: { id: "e-a2", type: "message" }, messages: [aExtra] },
+				{ sourceEntry: { id: "e-u3", type: "message" }, messages: [u3Sync] },
+				{ sourceEntry: { id: "e-a3", type: "message" }, messages: [a3Sync] },
+			];
+			const dbPathDual = path.join(cfg.geminiDir, "antigravity-cli", "conversations", `${originalAgySessionId}.db`);
+			const dbP01 = new DatabaseSync(dbPathDual);
+			dbP01.prepare("DELETE FROM steps").run();
+			dbP01
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 23, 3, ?)")
+				.run(encodeCheckpointPayload("<summary>First turn only</summary>"));
+			dbP01
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 14, 3, ?)")
+				.run(Buffer.from("later-user-step"));
+			dbP01.close();
+			ledger1.lastObservedCheckpointStepIdx = -1;
+			ledger1.backendCheckpoint = undefined;
+			const rejectedStaleDbCkpt = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("e-u3"),
+				activeCtx,
+			);
+			assert.equal(
+				rejectedStaleDbCkpt,
+				undefined,
+				"P0-1 反例 B: 保留真实边界下，DB 检查点 idx=2 后仍有新步 idx=3 时，绝不得认定其覆盖 6 条已同步消息并放行丢弃前 4 条",
+			);
+			const ckptAfterP01 = getLedger().backendCheckpoint;
+			assert.ok(
+				!ckptAfterP01 || ckptAfterP01.messageCount <= 2,
+				"P0-1 反例 B: 最多只可证明早期检查点覆盖已落盘的前 2 条，绝不得错绑 6 条",
+			);
+
+			// 3a-2. P0-1 反例 C / C2 / C3 / C4（第四轮复审核心反例完整固化）：
+			//       保留自然边界 [[2, 2]]（Turn 1 落盘 idx=0(14),1(23),2(15)），Turns 2-3 未在 SQLite 写入新输入或生成步：
+			//       - 反例 C：仅在末尾追加 idx=3 step_type=23（摘要 FIRST_TURN_ONLY），绝不得认定覆盖 5 条并放行丢弃前 4 条；
+			//       - 反例 C2：在 idx=3 塞无关 step_type=101 + idx=4 step_type=23，仍必须严格拒绝；
+			//       - 反例 C3：在 idx=3 塞旧内容 step_type=14（内容不匹配第 3 轮文本）+ idx=4 step_type=23，仍必须严格拒绝；
+			//       - 反例 C4：persistTurnAnchor 遇到末尾仅新增 step_type=23/101（无新 step_type=15）时绝不登记假边界；
+			//       - 抗变异：历史边界严格单调保护（last && maxStepIdx <= last.maxStepIdx）在无 lastStepContext 时仍独立拦截回退/重复步号。
+			const dbP01C = new DatabaseSync(dbPathDual);
+			dbP01C.prepare("DELETE FROM steps").run();
+			dbP01C
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?)")
+				.run(encodeUserInputStepPayload("TRIGGER_NATIVE_CHECKPOINT_CYCLE"));
+			dbP01C
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 23, 3, ?)")
+				.run(encodeCheckpointPayload("<summary>TURN1_ORIG</summary>"));
+			dbP01C
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 15, 3, NULL)")
+				.run();
+			dbP01C
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 23, 3, ?)")
+				.run(encodeCheckpointPayload("<summary>FIRST_TURN_ONLY</summary>"));
+			dbP01C.close();
+			ledger1.lastObservedCheckpointStepIdx = -1;
+			ledger1.backendCheckpoint = undefined;
+			const rejectedCounterexampleC = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("e-u3"),
+				activeCtx,
+			);
+			assert.equal(
+				rejectedCounterexampleC,
+				undefined,
+				"P0-1 反例 C: 末尾仅新增 step_type=23（无当步输入落盘且前序断裂）绝不得签发 FIRST_TURN_ONLY 覆盖前 4 条",
+			);
+			const ckptAfterC = getLedger().backendCheckpoint;
+			assert.ok(
+				!ckptAfterC || ckptAfterC.messageCount <= 2,
+				"P0-1 反例 C: 覆盖范围必须退回已验证历史边界（<=2）",
+			);
+
+			// 反例 C2：中间仅插入无关 step_type=101 + step_type=23
+			const dbP01C2 = new DatabaseSync(dbPathDual);
+			dbP01C2.prepare("DELETE FROM steps WHERE idx >= 3").run();
+			dbP01C2
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 101, 3, ?)")
+				.run(Buffer.from("ephemeral-status-step"));
+			dbP01C2
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 23, 3, ?)")
+				.run(encodeCheckpointPayload("<summary>FIRST_TURN_ONLY_C2</summary>"));
+			dbP01C2.close();
+			ledger1.lastObservedCheckpointStepIdx = -1;
+			ledger1.backendCheckpoint = undefined;
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("e-u3"), activeCtx),
+				undefined,
+				"P0-1 反例 C2: 无关 step_type=101 绝不得充当本步用户输入落盘证明",
+			);
+
+			// 反例 C3：中间插入内容为旧轮次的伪造 step_type=14（不含本轮第 3 轮文本）+ step_type=23
+			const dbP01C3 = new DatabaseSync(dbPathDual);
+			dbP01C3.prepare("DELETE FROM steps WHERE idx >= 3").run();
+			dbP01C3
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 14, 3, ?)")
+				.run(encodeUserInputStepPayload("UNRELATED_OLD_PROMPT_TEXT"));
+			dbP01C3
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 23, 3, ?)")
+				.run(encodeCheckpointPayload("<summary>FIRST_TURN_ONLY_C3</summary>"));
+			dbP01C3.close();
+			ledger1.lastObservedCheckpointStepIdx = -1;
+			ledger1.backendCheckpoint = undefined;
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("e-u3"), activeCtx),
+				undefined,
+				"P0-1 反例 C3: step_type=14 解码文本不匹配本步输入时绝不得采信路径 B",
+			);
+
+			// 反例 C4：persistTurnAnchor 仅见到末尾新增 step_type=23 / 101（无新 step_type=15）时绝不把 6 条消息绑定成新边界
+			const boundariesBeforePersist = ledger1.verifiedStepBoundaries.length;
+			await coord.persistTurnAnchor(sixMsgs, "pi-sess-dual-compact");
+			assert.equal(
+				ledger1.verifiedStepBoundaries.length,
+				boundariesBeforePersist,
+				"P0-1 反例 C4: persistTurnAnchor 在无新完成 step_type=15 推进时绝不得登记假边界",
+			);
+
+			// P0-1 第五轮反例 1：复制第 1 轮已完成 step_type=15 到 idx=3 再调用 persistTurnAnchor(sixMsgs)，
+			// 因前序历史断裂且无第 3 轮输入与回复归属，verifiedStepBoundaries 必须维持 [[2,2]] 绝不扩张为 [3,6]，丢弃前 4 条仍拒绝！
+			const dbP01Copy15 = new DatabaseSync(dbPathDual);
+			dbP01Copy15.prepare("DELETE FROM steps WHERE idx >= 3").run();
+			dbP01Copy15
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 15, 3, ?)")
+				.run(encodePlannerResponseStepPayload("CHECKPOINT_STEP_DONE"));
+			dbP01Copy15.close();
+			await coord.persistTurnAnchor(sixMsgs, "pi-sess-dual-compact");
+			assert.deepEqual(
+				ledger1.verifiedStepBoundaries.map((b) => [b.maxStepIdx, b.messageCount]),
+				[[2, 2]],
+				"P0-1 第五轮反例 1: 复制旧已完成 step_type=15 到 idx=3 后 persistTurnAnchor 绝不得把边界扩至 [3,6]",
+			);
+			const dbP01Copy15Ckpt = new DatabaseSync(dbPathDual);
+			dbP01Copy15Ckpt
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 23, 3, ?)")
+				.run(encodeCheckpointPayload("<summary>FIRST_TURN_ONLY</summary>"));
+			dbP01Copy15Ckpt.close();
+			ledger1.lastObservedCheckpointStepIdx = -1;
+			ledger1.backendCheckpoint = undefined;
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("e-u3"), activeCtx),
+				undefined,
+				"P0-1 第五轮反例 1: 存在复制旧 step_type=15 + 新 step_type=23 时丢弃前 4 条必须拒绝",
+			);
+
+			// P0-1 第五轮反例 2：保存锚点（syncedMessageCount=6 但真实 verifiedStepBoundary 仅 [2,2]）后失效并恢复原物理会话（路径 1 精确 resume），
+			// 恢复后的 verifiedStepBoundaries 必须保持 [[2,2]] 而非错误推定为 [[2,6]]，且丢弃前 4 条仍严格拒绝！
+			const resumeTestPiSid = "pi-sess-p01-resume-isolated";
+			const rU1: UserMessage = { role: "user", content: "TRIGGER_NATIVE_CHECKPOINT_CYCLE", timestamp: 21 };
+			const rA1 = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [rU1] }), { sessionId: resumeTestPiSid })
+				.result();
+			const resumeOrigAgyId = rA1.responseId!;
+			const rU2: UserMessage = { role: "user", content: "FOLLOWUP_MSG:resume-turn-2", timestamp: 22 };
+			const rA2 = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [rU1, rA1, rU2] }), { sessionId: resumeTestPiSid })
+				.result();
+			const rU3: UserMessage = { role: "user", content: "FOLLOWUP_MSG:resume-turn-3", timestamp: 23 };
+			const rA3 = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [rU1, rA1, rU2, rA2, rU3] }), {
+					sessionId: resumeTestPiSid,
+				})
+				.result();
+			const resumeSixMsgs = [rU1, rA1, rU2, rA2, rU3, rA3];
+			const branchLenBeforeResumeSave = branchEntries.length;
+			await coord.persistTurnAnchor(resumeSixMsgs, resumeTestPiSid);
+			const capturedBranchEntriesForResume = branchEntries.slice(branchLenBeforeResumeSave);
+			const savedResumeAnchor = capturedBranchEntriesForResume[capturedBranchEntriesForResume.length - 1] as {
+				data?: { messageCount?: number; verifiedStepBoundary?: { maxStepIdx: number; messageCount: number } };
+			};
+			assert.equal(savedResumeAnchor?.data?.messageCount, 6);
+			assert.deepEqual(
+				[savedResumeAnchor?.data?.verifiedStepBoundary?.maxStepIdx, savedResumeAnchor?.data?.verifiedStepBoundary?.messageCount],
+				[2, 2],
+				"P0-1 第五轮反例 2: 持久化锚点必须严格分离 syncedMessageCount(6) 与 verifiedStepBoundary([2,2])",
+			);
+			const origGetBranch = activeCtx.sessionManager.getBranch;
+			(activeCtx.sessionManager as unknown as { getBranch: () => SessionEntry[] }).getBranch = () =>
+				capturedBranchEntriesForResume;
+			try {
+				await coord.invalidatePiSession(resumeTestPiSid);
+				const rU4: UserMessage = { role: "user", content: "FOLLOWUP_MSG:第4轮恢复续跑", timestamp: 24 };
+				const rA4 = await coord
+					.streamSimple(activeCtx.model!, normalizeContext({ messages: [...resumeSixMsgs, rU4] }), {
+						sessionId: resumeTestPiSid,
+					})
+					.result();
+				assert.equal(rA4.responseId, resumeOrigAgyId, "路径 1 精确恢复应保留同一物理 AGY UUID");
+				const resumedLedger = getLedger(resumeTestPiSid);
+				assert.deepEqual(
+					resumedLedger.verifiedStepBoundaries.map((b) => [b.maxStepIdx, b.messageCount]),
+					[[2, 2]],
+					"P0-1 第五轮反例 2: 路径 1 恢复原会话后绝不得通过 initialMaxStepIdx + priorHistory.length 臆造 [2,6] 覆盖边界",
+				);
+				const resumeDbPath = path.join(cfg.geminiDir, "antigravity-cli", "conversations", `${resumeOrigAgyId}.db`);
+				const dbAfterResumeCkpt = new DatabaseSync(resumeDbPath);
+				dbAfterResumeCkpt
+					.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 23, 3, ?)")
+					.run(encodeCheckpointPayload("<summary>FIRST_TURN_ONLY</summary>"));
+				dbAfterResumeCkpt.close();
+				resumedLedger.lastObservedCheckpointStepIdx = -1;
+				resumedLedger.backendCheckpoint = undefined;
+				const resumeEntries: Array<{
+					sourceEntry: { id: string; type: string };
+					messages: Array<UserMessage | AssistantMessage | ToolResultMessage>;
+				}> = [
+					{ sourceEntry: { id: "r-u1", type: "message" }, messages: [rU1] },
+					{ sourceEntry: { id: "r-a1", type: "message" }, messages: [rA1] },
+					{ sourceEntry: { id: "r-u2", type: "message" }, messages: [rU2] },
+					{ sourceEntry: { id: "r-a2", type: "message" }, messages: [rA2] },
+					{ sourceEntry: { id: "r-u3", type: "message" }, messages: [rU3] },
+					{ sourceEntry: { id: "r-a3", type: "message" }, messages: [rA3] },
+					{ sourceEntry: { id: "r-u4", type: "message" }, messages: [rU4] },
+					{ sourceEntry: { id: "r-a4", type: "message" }, messages: [rA4] },
+				];
+				const resumedCtx = {
+					...activeCtx,
+					sessionManager: {
+						...activeCtx.sessionManager,
+						getSessionId: () => resumeTestPiSid,
+						buildSessionProjection: () => ({
+							entries: resumeEntries,
+							messages: resumeEntries.flatMap((e) => e.messages),
+						}),
+					},
+				} as unknown as ExtensionContext;
+				assert.equal(
+					await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("r-u3"), resumedCtx),
+					undefined,
+					"P0-1 第五轮反例 2: 路径 1 恢复后丢弃前 4 条绝不得误签发 FIRST_TURN_ONLY",
+				);
+			} finally {
+				(activeCtx.sessionManager as unknown as { getBranch: () => SessionEntry[] }).getBranch = origGetBranch;
+			}
+
+			// P0-2 第五轮 6 类弱证明反例逐一验证（完整正文、纯图片哈希、双工具全集、精确 ID 边界、双连续用户输入、端到端尾部追加文本）
+			const p02Sid = "p02-strict-input-evidence-db";
+			const p02DbPath = path.join(cfg.geminiDir, "antigravity-cli", "conversations", `${p02Sid}.db`);
+			const resetP02Db = (
+				rows: Array<{ idx: number; stepType: number; payload: Buffer }>,
+			) => {
+				fs.rmSync(p02DbPath, { force: true });
+				const d = new DatabaseSync(p02DbPath);
+				d.exec("CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer, step_payload blob, metadata blob);");
+				for (const r of rows) {
+					d.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, ?, 3, ?, NULL)").run(
+						r.idx,
+						r.stepType,
+						r.payload,
+					);
+				}
+				d.close();
+			};
+			const encTool132 = (callId: string, outText: string, toolName?: string): Buffer => {
+				const encV = (n: number): number[] => {
+					const out: number[] = [];
+					let v = n;
+					while (v >= 0x80) {
+						out.push((v & 0x7f) | 0x80);
+						v = Math.floor(v / 128);
+					}
+					out.push(v);
+					return out;
+				};
+				const bytesF = (fn: number, buf: Buffer | string) => {
+					const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, "utf8");
+					return Buffer.concat([Buffer.from([...encV((fn << 3) | 2), ...encV(b.length)]), b]);
+				};
+				const tcInner = toolName
+					? Buffer.concat([bytesF(1, callId), bytesF(2, toolName)])
+					: bytesF(1, callId);
+				const meta = bytesF(4, tcInner);
+				const f140 = bytesF(2, bytesF(1, outText));
+				return Buffer.concat([bytesF(5, meta), bytesF(140, f140)]);
+			};
+
+			// P0-2 (1): 前 128 字符相同、后文不同 -> 必须拒绝
+			const prefix128 = "X".repeat(130);
+			resetP02Db([
+				{ idx: 1, stepType: 14, payload: encodeUserInputStepPayload(`${prefix128}_SQLITE_DIFFERENT_TAIL`) },
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [{ textParts: [`${prefix128}_EXPECTED_TAIL`], imageHashes: [] }],
+					toolResults: [],
+					hasUnexpectedRoles: false,
+				}),
+				false,
+				"P0-2 (1): 前 128 字符相同但后文不同必须拒绝",
+			);
+
+			// P0-2 (2): 纯图片输入，SQLite 仅有无关文本 -> 拒绝；带精确 f19.f9 图片字节 -> 通过
+			const rawImgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+			const rawImgHash = crypto.createHash("sha256").update(rawImgBytes).digest("hex");
+			resetP02Db([
+				{ idx: 1, stepType: 14, payload: encodeUserInputStepPayload("UNRELATED_TEXT_ONLY") },
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [{ textParts: [], imageHashes: [rawImgHash] }],
+					toolResults: [],
+					hasUnexpectedRoles: false,
+				}),
+				false,
+				"P0-2 (2): 纯图片输入而 SQLite 仅含无关文本时必须拒绝",
+			);
+			resetP02Db([
+				{ idx: 1, stepType: 14, payload: encodeUserInputStepPayload("", [{ mimeType: "image/png", bytes: rawImgBytes }]) },
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [{ textParts: [], imageHashes: [rawImgHash] }],
+					toolResults: [],
+					hasUnexpectedRoles: false,
+				}),
+				true,
+				"P0-2 (2) 对照: SQLite f19.f9 图片字节 SHA-256 精确匹配时应通过",
+			);
+
+			// P0-2 (3): 两个工具结果仅落盘 1 个 -> 拒绝；两个全部落盘 -> 通过
+			resetP02Db([
+				{ idx: 1, stepType: 132, payload: encTool132("call_tool_A", "RES_A") },
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [],
+					toolResults: [
+						{ toolCallId: "call_tool_A", fullText: "RES_A" },
+						{ toolCallId: "call_tool_B", fullText: "RES_B" },
+					],
+					hasUnexpectedRoles: false,
+				}),
+				false,
+				"P0-2 (3): 两个工具结果仅落盘其一时必须拒绝",
+			);
+
+			// P0-2 (4): 预期 call_1，实际仅落盘 call_10（含 step_type=132 与 step_type=14 两种形态）-> 必须拒绝
+			resetP02Db([
+				{ idx: 1, stepType: 132, payload: encTool132("call_10", "RES_10") },
+				{ idx: 2, stepType: 14, payload: encodeUserInputStepPayload("Detached tool result for call_10: OK") },
+				{ idx: 3, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 3, {
+					userMessages: [],
+					toolResults: [{ toolCallId: "call_1", fullText: "OK" }],
+					hasUnexpectedRoles: false,
+				}),
+				false,
+				"P0-2 (4): call_1 绝不得误命中 call_10",
+			);
+
+			// P0-2 (5): 连续两个用户输入 [U_FIRST, U_SECOND]，仅落盘最后一个 U_SECOND -> 必须拒绝；合并或双步全落盘 -> 通过
+			resetP02Db([
+				{ idx: 1, stepType: 14, payload: encodeUserInputStepPayload("U_SECOND") },
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [
+						{ textParts: ["U_FIRST"], imageHashes: [] },
+						{ textParts: ["U_SECOND"], imageHashes: [] },
+					],
+					toolResults: [],
+					hasUnexpectedRoles: false,
+				}),
+				false,
+				"P0-2 (5): 连续两条用户输入仅落盘最后一条时必须拒绝",
+			);
+
+			// P1-B (1)-(4): ToolResultMessage 图片 SHA-256 强制校验、多条同文 agy_mcp_* 严格 1-to-1 消费及 XML 属性防误命中
+			const encTool132WithImages = (
+				callId: string,
+				outText: string | undefined,
+				imgs: Array<{ mimeType: string; bytes: Buffer }> = [],
+			): Buffer => {
+				const encV = (n: number): number[] => {
+					const out: number[] = [];
+					let v = n;
+					while (v >= 0x80) {
+						out.push((v & 0x7f) | 0x80);
+						v = Math.floor(v / 128);
+					}
+					out.push(v);
+					return out;
+				};
+				const bytesF = (fn: number, buf: Buffer | string) => {
+					const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, "utf8");
+					return Buffer.concat([Buffer.from([...encV((fn << 3) | 2), ...encV(b.length)]), b]);
+				};
+				const meta = bytesF(4, bytesF(1, callId));
+				const resultParts: Buffer[] = [];
+				if (outText !== undefined) {
+					resultParts.push(bytesF(1, outText));
+				}
+				for (const img of imgs) {
+					resultParts.push(bytesF(4, Buffer.concat([bytesF(1, img.mimeType), bytesF(2, img.bytes)])));
+				}
+				const f140 = bytesF(2, Buffer.concat(resultParts));
+				return Buffer.concat([bytesF(5, meta), bytesF(140, f140)]);
+			};
+
+			const toolImgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 9, 8, 7, 6]);
+			const toolImgHash = crypto.createHash("sha256").update(toolImgBytes).digest("hex");
+			const wrongToolImgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 1]);
+
+			// P1-B (1a): 纯图片工具结果绝不对零图片 SQLite step_type=132 返回 true，精确匹配图片 SHA-256 时通过
+			resetP02Db([
+				{ idx: 1, stepType: 132, payload: encTool132WithImages("tc_img_only", undefined, []) },
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [],
+					toolResults: [{ toolCallId: "tc_img_only", imageHashes: [toolImgHash] }],
+					hasUnexpectedRoles: false,
+				}),
+				false,
+				"P1-B: 纯图片工具结果绝不得对零图片 step_type=132 返回 true",
+			);
+			resetP02Db([
+				{
+					idx: 1,
+					stepType: 132,
+					payload: encTool132WithImages("tc_img_only", undefined, [
+						{ mimeType: "image/png", bytes: toolImgBytes },
+					]),
+				},
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [],
+					toolResults: [{ toolCallId: "tc_img_only", imageHashes: [toolImgHash] }],
+					hasUnexpectedRoles: false,
+				}),
+				true,
+				"P1-B 对照: 纯图片工具结果在 step_type=132 图片 SHA-256 精确匹配时应通过",
+			);
+
+			// P1-B (1b): 多模态延迟投递 step_type=14（纯图占位句 + f19.f9 图片字节；图文 + 附注尾句）精确核验图片字节
+			resetP02Db([
+				{
+					idx: 1,
+					stepType: 14,
+					payload: encodeUserInputStepPayload(
+						`<tool_result id="tc_def_img" tool="read" status="ok">\n[Attached 1 image(s) from tool "read" delivered via multimodal prompt]\n</tool_result>`,
+						[{ mimeType: "image/png", bytes: wrongToolImgBytes }],
+					),
+				},
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [],
+					toolResults: [{ toolCallId: "tc_def_img", imageHashes: [toolImgHash] }],
+					hasUnexpectedRoles: false,
+				}),
+				false,
+				"P1-B: 延迟投递纯图工具结果图片字节不匹配时必须拒绝",
+			);
+			resetP02Db([
+				{
+					idx: 1,
+					stepType: 14,
+					payload: encodeUserInputStepPayload(
+						`<tool_result id="tc_def_mix" tool="read" status="ok">\nMIX_BODY_TEXT\n[Attached 1 image(s) from tool "read" below]\n</tool_result>`,
+						[{ mimeType: "image/png", bytes: toolImgBytes }],
+					),
+				},
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [],
+					toolResults: [{ toolCallId: "tc_def_mix", fullText: "MIX_BODY_TEXT", imageHashes: [toolImgHash] }],
+					hasUnexpectedRoles: false,
+				}),
+				true,
+				"P1-B 对照: 图文混合延迟投递正文与图片 SHA-256 均精确匹配时应通过",
+			);
+
+			// P1-B (2): 两条同文 agy_mcp_* 工具结果严格 1-to-1 消费，单行 SQLite 绝不能被复用两次
+			resetP02Db([
+				{ idx: 1, stepType: 132, payload: encTool132("native_mcp_row_1", "IDENTICAL_MCP_OUT", "mcp_pi_tools_bash") },
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [],
+					toolResults: [
+						{ toolCallId: "agy_mcp_1", toolName: "bash", fullText: "IDENTICAL_MCP_OUT" },
+						{ toolCallId: "agy_mcp_2", toolName: "bash", fullText: "IDENTICAL_MCP_OUT" },
+					],
+					hasUnexpectedRoles: false,
+				}),
+				false,
+				"P1-B: 两条同文 agy_mcp_* 工具结果绝不得共同复用单条 step_type=132 记录",
+			);
+			resetP02Db([
+				{ idx: 1, stepType: 132, payload: encTool132("native_mcp_row_1", "IDENTICAL_MCP_OUT", "mcp_pi_tools_bash") },
+				{ idx: 2, stepType: 132, payload: encTool132("native_mcp_row_2", "IDENTICAL_MCP_OUT", "mcp_pi_tools_bash") },
+				{ idx: 3, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 3, {
+					userMessages: [],
+					toolResults: [
+						{ toolCallId: "agy_mcp_1", toolName: "bash", fullText: "IDENTICAL_MCP_OUT" },
+						{ toolCallId: "agy_mcp_2", toolName: "bash", fullText: "IDENTICAL_MCP_OUT" },
+					],
+					hasUnexpectedRoles: false,
+				}),
+				true,
+				"P1-B 对照: SQLite 存在两条独立 step_type=132 记录时一对一消费通过",
+			);
+
+			// P1-B (3): step_type=14 XML 属性 status="ok" 绝不得误命中期望正文 fullText="ok"
+			resetP02Db([
+				{
+					idx: 1,
+					stepType: 14,
+					payload: encodeUserInputStepPayload(
+						`<tool_result id="tc_attr_collision" tool="bash" status="ok">\nDIFFERENT_ACTUAL_BODY\n</tool_result>`,
+					),
+				},
+				{ idx: 2, stepType: 23, payload: encodeCheckpointPayload("<summary>S</summary>") },
+			]);
+			assert.equal(
+				await verifyStepInputPersistedBeforeCheckpoint(cfg, p02Sid, 0, 2, {
+					userMessages: [],
+					toolResults: [{ toolCallId: "tc_attr_collision", fullText: "ok" }],
+					hasUnexpectedRoles: false,
+				}),
+				false,
+				'P1-B: step_type=14 XML 属性 status="ok" 绝不得误命中 fullText="ok"',
+			);
+
+			// P1-B (4): 验证 TurnCoordinator.extractStepInputEvidence 真实提取 ToolResultMessage 的 imageHashes
+			const extractedEvidence = (
+				coord as unknown as {
+					extractStepInputEvidence: (
+						msgs: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+						preTurnSyncedCount: number,
+					) => {
+						toolResults: Array<{ toolCallId: string; fullText?: string; imageHashes?: string[] }>;
+					};
+				}
+			).extractStepInputEvidence(
+				[
+					{
+						role: "toolResult",
+						toolCallId: "tc_extract_img",
+						toolName: "read",
+						content: [
+							{ type: "text", text: "IMG_CAPTION" },
+							{ type: "image", mimeType: "image/png", data: toolImgBytes.toString("base64") },
+						],
+						isError: false,
+						timestamp: 100,
+					},
+				],
+				0,
+			);
+			assert.deepEqual(extractedEvidence.toolResults, [
+				{
+					toolCallId: "tc_extract_img",
+					toolName: "read",
+					fullText: "IMG_CAPTION",
+					imageHashes: [toolImgHash],
+				},
+			]);
+
+			// P0-2/P0-3: TurnCoordinator 入口对空/未知会话的 elicitation/create 同样必须直接取消
+			const coordElicitHandler = (
+				coord as unknown as {
+					handleElicitationRequest: (params: Record<string, unknown>) => Promise<{ action: string }>;
+				}
+			).handleElicitationRequest.bind(coord);
+			assert.deepEqual(await coordElicitHandler({ sessionId: "", mode: "form", message: "empty" }), {
+				action: "cancel",
+			});
+			assert.deepEqual(
+				await coordElicitHandler({ sessionId: "non-existent-agy-session", mode: "form", message: "unknown" }),
+				{ action: "cancel" },
+			);
+
+			// 正交抗变异测试 1（历史完全连续，仅当步输入追加“不是当前请求”不匹配 -> 独立杀死「无条件接受输入检查」变异！）：
+			const orthoSid1 = "pi-sess-ortho-bad-input";
+			const orthoU1: UserMessage = { role: "user", content: "TRIGGER_NATIVE_CHECKPOINT_CYCLE", timestamp: 60 };
+			const orthoA1 = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [orthoU1] }), { sessionId: orthoSid1 })
+				.result();
+			const orthoU2: UserMessage = { role: "user", content: "FOLLOWUP_MSG:ORTHO_T2_EXACT", timestamp: 61 };
+			const orthoA2 = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [orthoU1, orthoA1, orthoU2] }), {
+					sessionId: orthoSid1,
+				})
+				.result();
+			const orthoLedger1 = getLedger(orthoSid1);
+			assert.deepEqual(
+				orthoLedger1.verifiedStepBoundaries.map((b) => [b.maxStepIdx, b.messageCount]),
+				[[2, 2]],
+				"正交测试 1 前置：第 1 轮已建立完整连续历史边界 [[2,2]]（覆盖 preTurnSyncedCount=2）",
+			);
+			const orthoDbPath1 = path.join(cfg.geminiDir, "antigravity-cli", "conversations", `${orthoA1.responseId}.db`);
+			const orthoDb1 = new DatabaseSync(orthoDbPath1);
+			orthoDb1
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 14, 3, ?)")
+				.run(encodeUserInputStepPayload("FOLLOWUP_MSG:ORTHO_T2_EXACT 不是当前请求"));
+			orthoDb1
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 23, 3, ?)")
+				.run(encodeCheckpointPayload("<summary>OTHER_INPUT</summary>"));
+			orthoDb1.close();
+			orthoLedger1.lastObservedCheckpointStepIdx = 2;
+			orthoLedger1.backendCheckpoint = undefined;
+			const ortho1Entries: Array<{
+				sourceEntry: { id: string; type: string };
+				messages: Array<UserMessage | AssistantMessage | ToolResultMessage>;
+			}> = [
+				{ sourceEntry: { id: "o1-u1", type: "message" }, messages: [orthoU1] },
+				{ sourceEntry: { id: "o1-a1", type: "message" }, messages: [orthoA1] },
+				{ sourceEntry: { id: "o1-u2", type: "message" }, messages: [orthoU2] },
+				{ sourceEntry: { id: "o1-a2", type: "message" }, messages: [orthoA2] },
+			];
+			const ortho1Ctx = {
+				...activeCtx,
+				sessionManager: {
+					...activeCtx.sessionManager,
+					getSessionId: () => orthoSid1,
+					buildSessionProjection: () => ({ entries: ortho1Entries, messages: ortho1Entries.flatMap((e) => e.messages) }),
+				},
+			} as unknown as ExtensionContext;
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("o1-a2"), ortho1Ctx),
+				undefined,
+				"正交抗变异 1: 历史完全连续但 SQLite 文本末尾多出「不是当前请求」时，必须拒绝路径 B 并拒签覆盖前 3 条的 OTHER_INPUT",
+			);
+			const orthoCkpt1 = getLedger(orthoSid1).backendCheckpoint;
+			assert.ok(
+				!orthoCkpt1 || orthoCkpt1.messageCount <= 2,
+				"正交抗变异 1: 覆盖计数必须回退路径 A 的 <= 2（绝不得为 3）",
+			);
+
+			// 正交抗变异测试 2（当步输入 100% 精确匹配，仅前序历史断裂 -> 独立杀死「删除 pathBAllowedForHistory」变异！）：
+			const orthoU3: UserMessage = { role: "user", content: "FOLLOWUP_MSG:ORTHO_T3_EXACT", timestamp: 62 };
+			const orthoA3 = await coord
+				.streamSimple(
+					activeCtx.model!,
+					normalizeContext({ messages: [orthoU1, orthoA1, orthoU2, orthoA2, orthoU3] }),
+					{ sessionId: orthoSid1 },
+				)
+				.result();
+			// 此时 preTurnSyncedCount = 4，但 verifiedStepBoundaries 仍为 [[2,2]]（第 2 轮断裂）；在 SQLite 写入 100% 精确匹配的第 3 轮输入 + 检查点
+			const orthoDb2 = new DatabaseSync(orthoDbPath1);
+			orthoDb2
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 14, 3, ?)")
+				.run(encodeUserInputStepPayload("FOLLOWUP_MSG:ORTHO_T3_EXACT"));
+			orthoDb2
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (6, 23, 3, ?)")
+				.run(encodeCheckpointPayload("<summary>BROKEN_HISTORY_BUT_EXACT_INPUT</summary>"));
+			orthoDb2.close();
+			orthoLedger1.lastObservedCheckpointStepIdx = 4;
+			orthoLedger1.backendCheckpoint = undefined;
+			const ortho2Entries: Array<{
+				sourceEntry: { id: string; type: string };
+				messages: Array<UserMessage | AssistantMessage | ToolResultMessage>;
+			}> = [
+				...ortho1Entries,
+				{ sourceEntry: { id: "o1-u3", type: "message" }, messages: [orthoU3] },
+				{ sourceEntry: { id: "o1-a3", type: "message" }, messages: [orthoA3] },
+			];
+			const ortho2Ctx = {
+				...activeCtx,
+				sessionManager: {
+					...activeCtx.sessionManager,
+					getSessionId: () => orthoSid1,
+					buildSessionProjection: () => ({ entries: ortho2Entries, messages: ortho2Entries.flatMap((e) => e.messages) }),
+				},
+			} as unknown as ExtensionContext;
+			// 同步检测也会运行 resolveProvenCheckpointCoverage，验证非自动压缩路径同样因 pathBAllowedForHistory=false 拒绝扩大到 5！
+			await coord.persistTurnAnchor(
+				[orthoU1, orthoA1, orthoU2, orthoA2, orthoU3, orthoA3],
+				orthoSid1,
+			);
+			const orthoCkpt2 = getLedger(orthoSid1).backendCheckpoint;
+			assert.ok(
+				!orthoCkpt2 || orthoCkpt2.messageCount <= 2,
+				"正交抗变异 2: 当步输入 100% 精确匹配但前序历史断裂时，pathBAllowedForHistory 必须阻止覆盖计数扩大到 5，严格退回 <= 2",
+			);
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("o1-u3"), ortho2Ctx),
+				undefined,
+				"正交抗变异 2: 前序历史断裂时丢弃前 4 条必须拒绝",
+			);
+
+			// 抗变异断言：即使无 lastStepContext，recordVerifiedStepBoundary 也必须严格拒绝 <= last.maxStepIdx 的重复/倒退步号
+			const savedStepCtx = (ledger1 as unknown as { lastStepContext?: unknown }).lastStepContext;
+			(ledger1 as unknown as { lastStepContext?: unknown }).lastStepContext = undefined;
+			const prevBoundLen = ledger1.verifiedStepBoundaries.length;
+			const lastMaxIdx = ledger1.verifiedStepBoundaries[prevBoundLen - 1]?.maxStepIdx ?? 2;
+			(
+				coord as unknown as {
+					recordVerifiedStepBoundary: (
+						l: unknown,
+						maxStepIdx: number,
+						msgs: readonly (UserMessage | AssistantMessage | ToolResultMessage)[],
+					) => void;
+				}
+			).recordVerifiedStepBoundary(ledger1, lastMaxIdx, sixMsgs);
+			assert.equal(
+				ledger1.verifiedStepBoundaries.length,
+				prevBoundLen,
+				"抗变异校验: 历史边界严格单调保护必须独立拒绝 <= last.maxStepIdx 的步号",
+			);
+			(ledger1 as unknown as { lastStepContext?: unknown }).lastStepContext = savedStepCtx;
+
+			// 3a-3. 抗变异校验（路径 3 内存 previousBackendCheckpoint 严格摘要）：
+			//       持有有效内存 backendCheckpoint（覆盖含图片的用户消息），在修改 AGENTS.md 强迫路径 3 重建时：
+			//       - 篡改压缩前用户消息中的图片字节 -> 内存重建因 strictDigest 不匹配拒绝复用旧摘要；
+			//       - 正向对照（同结构不篡改图片字节）-> 路径 3 内存重建立即复用 NATIVE_CKPT_SUMMARY_V1！
+			const p3MemSid = "pi-sess-p3-mem-strict";
+			const p3ImgOrig: UserMessage = {
+				role: "user",
+				content: [
+					{ type: "image", data: "AAAA_ORIGINAL_BYTES==", mimeType: "image/png" },
+					{ type: "text", text: "TRIGGER_NATIVE_CHECKPOINT_CYCLE" },
+				],
+				timestamp: 40,
+			};
+			const p3A1 = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [p3ImgOrig] }), {
+					sessionId: p3MemSid,
+				})
+				.result();
+			assert.equal(p3A1.stopReason, "stop");
+			const p3Ledger = getLedger(p3MemSid);
+			assert.ok(p3Ledger.backendCheckpoint?.summary?.includes("NATIVE_CKPT_SUMMARY_V1"));
+
+			// 正向对照会话：完全相同历史，修改 AGENTS.md 触发路径 3 内存重建时不篡改图片 -> 必须复用原生摘要
+			const p3CtrlSid = "pi-sess-p3-mem-strict-ctrl";
+			const p3CtrlA1 = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [p3ImgOrig] }), {
+					sessionId: p3CtrlSid,
+				})
+				.result();
+			assert.equal(p3CtrlA1.stopReason, "stop");
+
+			// 切换工作目录迫使路径 3 走内存 previousBackendCheckpoint 评估分支（且不依赖 bridgePiAgentsMd）；
+			// 注意：computeTranscriptDigest 对图片仅记类型占位，唯一拦截图片字节篡改的正是第 4267 行的 strictDigest 条件！
+			const p3RebuildDir = path.join(tmpRoot, "p3-rebuild-cwd");
+			fs.mkdirSync(p3RebuildDir, { recursive: true });
+			const prevActiveCwd = activeCtx.cwd;
+			(activeCtx as unknown as { cwd: string }).cwd = p3RebuildDir;
+			try {
+				const p3ImgTampered: UserMessage = {
+					role: "user",
+					content: [
+						{ type: "image", data: "BBBB_TAMPERED_BYTES==", mimeType: "image/png" },
+						{ type: "text", text: "TRIGGER_NATIVE_CHECKPOINT_CYCLE" },
+					],
+					timestamp: 40,
+				};
+				const p3U2: UserMessage = { role: "user", content: "FOLLOWUP_MSG:after-img-tamper", timestamp: 41 };
+				let p3TamperedPayload: unknown;
+				const p3A2 = await coord
+					.streamSimple(activeCtx.model!, normalizeContext({ messages: [p3ImgTampered, p3A1, p3U2] }), {
+						sessionId: p3MemSid,
+						onPayload: (p) => {
+							p3TamperedPayload = p;
+						},
+					})
+					.result();
+				assert.equal(p3A2.stopReason, "stop");
+				assert.notEqual(p3A2.responseId, p3A1.responseId, "cwd 变更应触发路径 3 重建");
+				assert.equal(
+					JSON.stringify(p3TamperedPayload).includes("NATIVE_CKPT_SUMMARY_V1"),
+					false,
+					"抗变异校验: 压缩前消息图片字节被篡改后，路径 3 内存 previousBackendCheckpoint 必须因 strictDigest 不匹配拒绝复用旧摘要",
+				);
+
+				let p3CtrlPayload: unknown;
+				const p3CtrlA2 = await coord
+					.streamSimple(activeCtx.model!, normalizeContext({ messages: [p3ImgOrig, p3CtrlA1, p3U2] }), {
+						sessionId: p3CtrlSid,
+						onPayload: (p) => {
+							p3CtrlPayload = p;
+						},
+					})
+					.result();
+				assert.equal(p3CtrlA2.stopReason, "stop");
+				assert.notEqual(p3CtrlA2.responseId, p3CtrlA1.responseId);
+				assert.equal(
+					JSON.stringify(p3CtrlPayload).includes("NATIVE_CKPT_SUMMARY_V1"),
+					true,
+					"抗变异正向对照: 未篡改图片字节时，路径 3 内存 previousBackendCheckpoint 应正常复用原生摘要",
+				);
+			} finally {
+				(activeCtx as unknown as { cwd: string }).cwd = prevActiveCwd;
+			}
+
+			// 3b. P1-2 未证实新检查点二次调用绝不回退旧检查点：
+			//     先持有可信旧检查点 stepIdx=2，再在 DB 出现更高 stepIdx=4（无法证明覆盖），
+			//     第一次调用拒绝且必须作废旧检查点，紧接着第二次调用同样必须返回 undefined（绝不回退签发 stepIdx=2）
+			ledger1.lastObservedCheckpointStepIdx = 2;
+			ledger1.usedTokens = 32_000;
+			ledger1.backendCheckpoint = {
+				agySessionId: originalAgySessionId,
+				stepIdx: 2,
+				messageCount: sixMsgs.length,
+				transcriptDigest: computeTranscriptDigest(sixMsgs),
+				strictDigest: computeStrictCompactionDigest(sixMsgs),
+				summary: "OLDER_STEP_2_SUMMARY",
+				provenForAutoCompact: true,
+			};
+			const dbP12 = new DatabaseSync(dbPathDual);
+			dbP12.prepare("DELETE FROM steps").run();
+			dbP12
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 23, 3, ?)")
+				.run(encodeCheckpointPayload("<summary>Unproven step 4</summary>"));
+			dbP12
+				.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 14, 3, ?)")
+				.run(Buffer.from("step-after-4"));
+			dbP12.close();
+			ledger1.verifiedStepBoundaries = [];
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("e-u3"), activeCtx),
+				undefined,
+				"P1-2: 首次发现未证实覆盖的 stepIdx=4 必须拒绝",
+			);
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("e-u3"), activeCtx),
+				undefined,
+				"P1-2: 第二次调用绝不得因水位已推进而回退签发已被取代的旧 stepIdx=2 摘要",
+			);
+
+			// 4. P0-2 严格全内容摘要反例（context_edit 改写 toolResult 正文）+ 真虚拟路由（api: "pi-virtual"）物理归属校验：
+			const toolUseAsst: AssistantMessage = {
+				...a1,
+				stopReason: "toolUse",
+				content: [{ type: "toolCall", id: "tc-p02-1", name: "read", arguments: { path: "secret.ts" } }],
+				timestamp: 20,
+			};
+			const trOriginal: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: "tc-p02-1",
+				toolName: "read",
+				content: [{ type: "text", text: "original" }],
+				isError: false,
+				timestamp: 21,
+			};
+			const trEdited: ToolResultMessage = {
+				...trOriginal,
+				content: [{ type: "text", text: "post-checkpoint context_edit" }],
+			};
+			const baseMsgsP02 = [u1, toolUseAsst, trOriginal, a1];
+			const editedMsgsP02 = [u1, toolUseAsst, trEdited, a1];
+			assert.equal(
+				computeTranscriptDigest(baseMsgsP02),
+				computeTranscriptDigest(editedMsgsP02),
+				"前置校验：context_edit 仅改 toolResult 正文时弱结构摘要确实相等",
+			);
+			assert.notEqual(
+				computeStrictCompactionDigest(baseMsgsP02),
+				computeStrictCompactionDigest(editedMsgsP02),
+				"P0-2: 严格内容摘要必须识别 toolResult 正文篡改",
+			);
+			ledger1.lastObservedCheckpointStepIdx = 10;
+			ledger1.syncedMessageCount = baseMsgsP02.length;
+			ledger1.syncedTranscriptDigest = computeTranscriptDigest(baseMsgsP02);
+			ledger1.syncedStrictDigest = computeStrictCompactionDigest(baseMsgsP02);
+			ledger1.usedTokens = 32_000;
+			ledger1.backendCheckpoint = {
+				agySessionId: originalAgySessionId,
+				stepIdx: 10,
+				messageCount: 3,
+				transcriptDigest: computeTranscriptDigest(baseMsgsP02.slice(0, 3)),
+				strictDigest: computeStrictCompactionDigest(baseMsgsP02.slice(0, 3)),
+				summary: "NATIVE_CKPT_SUMMARY_V1",
+				provenForAutoCompact: true,
+			};
+			projectedEntries = [
+				{ sourceEntry: { id: "e-p02-1", type: "message" }, messages: [u1] },
+				{ sourceEntry: { id: "e-p02-2", type: "message" }, messages: [toolUseAsst] },
+				{ sourceEntry: { id: "e-p02-3", type: "message" }, messages: [trEdited] },
+				{ sourceEntry: { id: "e-p02-4", type: "message" }, messages: [a1] },
+			];
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("e-p02-4"), activeCtx),
+				undefined,
+				"P0-2 反例: 丢弃前缀内的 toolResult 正文被 context_edit 改写后，必须严格拒绝复用旧摘要",
+			);
+
+			// 真实 api: "pi-virtual" 虚拟路由隔离测试（全前缀严格同步，仅改变末条 assistant 归属）
+			const virtualModel: Model<Api> = {
+				...TEST_MODEL,
+				api: "pi-virtual",
+				provider: "fusion-router",
+				id: "router/fusion",
+			};
+			const savedModel = activeCtx.model;
+			(activeCtx as { model: Model<Api> }).model = virtualModel;
+
+			// 4a. 虚拟路由 + 外部 provider (anthropic) -> 拒绝
+			const externalAsst: AssistantMessage = {
+				...a1,
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				responseId: "ext-resp-1",
+			};
+			const virtExtMsgs = [u1, externalAsst];
+			ledger1.syncedMessageCount = virtExtMsgs.length;
+			ledger1.syncedTranscriptDigest = computeTranscriptDigest(virtExtMsgs);
+			ledger1.syncedStrictDigest = computeStrictCompactionDigest(virtExtMsgs);
+			ledger1.backendCheckpoint = {
+				agySessionId: originalAgySessionId,
+				stepIdx: 10,
+				messageCount: 2,
+				transcriptDigest: computeTranscriptDigest(virtExtMsgs),
+				strictDigest: computeStrictCompactionDigest(virtExtMsgs),
+				summary: "NATIVE_CKPT_SUMMARY_V1",
+				provenForAutoCompact: true,
+			};
+			projectedEntries = [
+				{ sourceEntry: { id: "e-v1", type: "message" }, messages: [u1] },
+				{ sourceEntry: { id: "e-v2", type: "message" }, messages: [externalAsst] },
+			];
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("e-v2"), activeCtx),
+				undefined,
+				"P0-2 虚拟路由(api=pi-virtual): 末条 assistant 为外部 provider 时必须拒绝",
+			);
+
+			// 4b. 虚拟路由 + 同属 antigravity 但来自另一个 responseId -> 拒绝
+			const otherSessionAgyAsst: AssistantMessage = {
+				...a1,
+				provider: "antigravity",
+				responseId: "different-agy-session-uuid-999",
+			};
+			const virtOtherSessMsgs = [u1, otherSessionAgyAsst];
+			ledger1.syncedMessageCount = virtOtherSessMsgs.length;
+			ledger1.syncedTranscriptDigest = computeTranscriptDigest(virtOtherSessMsgs);
+			ledger1.syncedStrictDigest = computeStrictCompactionDigest(virtOtherSessMsgs);
+			ledger1.backendCheckpoint = {
+				agySessionId: originalAgySessionId,
+				stepIdx: 10,
+				messageCount: 2,
+				transcriptDigest: computeTranscriptDigest(virtOtherSessMsgs),
+				strictDigest: computeStrictCompactionDigest(virtOtherSessMsgs),
+				summary: "NATIVE_CKPT_SUMMARY_V1",
+				provenForAutoCompact: true,
+			};
+			projectedEntries = [
+				{ sourceEntry: { id: "e-v1", type: "message" }, messages: [u1] },
+				{ sourceEntry: { id: "e-v2", type: "message" }, messages: [otherSessionAgyAsst] },
+			];
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("e-v2"), activeCtx),
+				undefined,
+				"P0-2 虚拟路由(api=pi-virtual): 同属 antigravity 但 responseId 属于不同物理会话时必须拒绝",
+			);
+
+			// 4c. 虚拟路由 + antigravity 且 responseId 严格等于当前 ledger.agySessionId -> 通过
+			const matchingAgyMsgs = [u1, a1];
+			ledger1.syncedMessageCount = matchingAgyMsgs.length;
+			ledger1.syncedTranscriptDigest = computeTranscriptDigest(matchingAgyMsgs);
+			ledger1.syncedStrictDigest = computeStrictCompactionDigest(matchingAgyMsgs);
+			ledger1.backendCheckpoint = {
+				agySessionId: originalAgySessionId,
+				stepIdx: 10,
+				messageCount: 2,
+				transcriptDigest: computeTranscriptDigest(matchingAgyMsgs),
+				strictDigest: computeStrictCompactionDigest(matchingAgyMsgs),
+				summary: "NATIVE_CKPT_SUMMARY_V1",
+				provenForAutoCompact: true,
+			};
+			projectedEntries = [
+				{ sourceEntry: { id: "e-u1", type: "message" }, messages: [u1] },
+				{ sourceEntry: { id: "e-a1", type: "message" }, messages: [a1] },
+			];
+			const virtAccepted = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("e-a1"),
+				activeCtx,
+			);
+			assert.ok(
+				virtAccepted?.compaction?.summary.includes("NATIVE_CKPT_SUMMARY_V1"),
+				"P0-2 虚拟路由(api=pi-virtual): provider=antigravity 且 responseId 精确匹配当前会话时应通过",
+			);
+			coord.handleSessionCompactFailed(activeCtx);
+			(activeCtx as { model: Model<Api> }).model = savedModel!;
+
+			// 5. P1-2 轮询与确认竞态验证：
+			// 5a. SQLite 存在锁/损坏读失败（readError=true）时绝不得回退复用旧 backendCheckpoint
+			const savedDbBackup = fs.readFileSync(dbPathDual);
+			fs.writeFileSync(dbPathDual, Buffer.from("CORRUPTED_NON_SQLITE_BYTES_FOR_READ_ERROR"));
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("e-a1"), activeCtx),
+				undefined,
+				"P1-2: 本地 SQLite 不可读/BUSY 时状态不确定，必须放弃拦截绝不回退复用旧检查点",
+			);
+			fs.writeFileSync(dbPathDual, savedDbBackup);
+
+			// 5b. 正常签发唯一令牌 + 失败清理后重签发新令牌
+			const abortedCtrl = new AbortController();
+			abortedCtrl.abort();
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(
+					makeAutoCompactEvent("e-a1", 512_000, "threshold", abortedCtrl.signal),
+					activeCtx,
+				),
+				undefined,
+				"P1-5: 已取消信号不得返回原生压缩结果",
+			);
+			const provided = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("e-a1"),
+				activeCtx,
+			);
+			assert.ok(provided?.compaction);
+			const token1 = (provided.compaction.details as { antigravityNativeCheckpoint?: { token?: string } })
+				?.antigravityNativeCheckpoint?.token;
+			assert.ok(token1);
+
+			coord.handleSessionCompactFailed(activeCtx);
+			const providedAgain = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("e-a1"),
+				activeCtx,
+			);
+			assert.ok(providedAgain?.compaction);
+			const token2 = (providedAgain.compaction.details as { antigravityNativeCheckpoint?: { token?: string } })
+				?.antigravityNativeCheckpoint?.token;
+			assert.ok(token2 && token2 !== token1, "失败清理后重试必须签发全新唯一令牌");
+
+			// 5c. P1-2 确认前检查点推进保护：签发 stepIdx=10 的令牌后、session_compact 确认前，若 ledger.backendCheckpoint 已推进到 stepIdx=20，
+			//     确认逻辑绝不能把 stepIdx=20 错绑为旧摘要的 messageCount=1
+			ledger1.backendCheckpoint = {
+				agySessionId: originalAgySessionId,
+				stepIdx: 20,
+				messageCount: 2,
+				transcriptDigest: computeTranscriptDigest(matchingAgyMsgs),
+				strictDigest: computeStrictCompactionDigest(matchingAgyMsgs),
+				summary: "NEWER_STEP_20_SUMMARY",
+				provenForAutoCompact: true,
+			};
+			const compactionSummaryUser: UserMessage = {
+				role: "user",
+				content: [
+					{
+						type: "text",
+						text:
+							"The conversation history before this point was compacted into the following summary:\n\n<summary>\n" +
+							providedAgain.compaction.summary +
+							"\n</summary>",
+					},
+				],
+				timestamp: 2,
+			};
+			const cmpEntry = {
+				type: "compaction",
+				id: "cmp-1",
+				parentId: null,
+				timestamp: new Date().toISOString(),
+				summary: providedAgain.compaction.summary,
+				firstKeptEntryId: "e-a1",
+				tokensBefore: 512_000,
+				details: providedAgain.compaction.details,
+			};
+			branchEntries.push(cmpEntry as unknown as SessionEntry);
+			projectedEntries = [
+				{ sourceEntry: { id: "cmp-1", type: "compaction" }, messages: [compactionSummaryUser] },
+				{ sourceEntry: { id: "e-a1", type: "message" }, messages: [a1] },
+			];
+			await coord.handleSessionCompact(
+				{
+					type: "session_compact",
+					fromExtension: true,
+					reason: "threshold",
+					willRetry: false,
+					compactionEntry: cmpEntry,
+				} as unknown as SessionCompactEvent,
+				activeCtx,
+			);
+			assert.equal(
+				ledger1.backendCheckpoint,
+				undefined,
+				"P1-2: 确认前若 backendCheckpoint 已推进到更新 stepIdx，必须清除过期坐标绝不将其与旧摘要错绑",
+			);
+			assert.equal(ledger1.lastSyncedToPiCheckpointStepIdx, 10);
+
+			// 6. 压缩后立即发送下一条消息：原地保留原 AGY 热会话（零重放）
+			const u2: UserMessage = { role: "user", content: "FOLLOWUP_MSG:保留热会话继续聊", timestamp: 3 };
+			let afterSyncPayload: unknown;
+			const a2 = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [compactionSummaryUser, a1, u2] }), {
+					sessionId: "pi-sess-dual-compact",
+					onPayload: (payload) => {
+						afterSyncPayload = payload;
+					},
+				})
+				.result();
+			assert.equal(a2.stopReason, "stop");
+			assert.equal(a2.responseId, originalAgySessionId, "同步原生摘要后应保留原 AGY 热会话不换新 UUID");
+			assert.ok(!JSON.stringify(afterSyncPayload).includes("<conversation-checkpoint>"));
+			assert.ok(JSON.stringify(afterSyncPayload).includes("保留热会话继续聊"));
+
+			// 7. P1-6 跨重启防重真正隔离验证（路径 A：经 anchor 持久化恢复；路径 B：清除 anchor 防重字段，仅靠 branch compaction details 恢复）
+			const msgsBeforeReboot = [compactionSummaryUser, a1, u2, a2];
+			projectedEntries = [
+				{ sourceEntry: { id: "cmp-1", type: "compaction" }, messages: [compactionSummaryUser] },
+				{ sourceEntry: { id: "e-a1", type: "message" }, messages: [a1] },
+				{ sourceEntry: { id: "e-u2", type: "message" }, messages: [u2] },
+				{ sourceEntry: { id: "e-a2", type: "message" }, messages: [a2] },
+			];
+			await coord.persistTurnAnchor(msgsBeforeReboot, "pi-sess-dual-compact");
+			const lastAnchorData = (
+				branchEntries[branchEntries.length - 1] as {
+					data?: { lastSyncedToPiCheckpointStepIdx?: number };
+				}
+			).data;
+			assert.equal(lastAnchorData?.lastSyncedToPiCheckpointStepIdx, 10);
+
+			// 7a. 纯 anchor-only 路径隔离验证（先移除 branchEntries 中的 compaction 条目，彻底消除 branch details 掩护！）
+			const savedCompactionEntries = branchEntries.filter((e) => e.type === "compaction");
+			for (let idx = branchEntries.length - 1; idx >= 0; idx--) {
+				if (branchEntries[idx].type === "compaction") {
+					branchEntries.splice(idx, 1);
+				}
+			}
+			assert.equal(
+				branchEntries.some((e) => e.type === "compaction"),
+				false,
+				"前置校验：7a 路径必须无任何 compaction 条目以真正隔离 anchor.lastSyncedToPiCheckpointStepIdx",
+			);
+			await coord.invalidatePiSession("pi-sess-dual-compact");
+			const uAfterReboot: UserMessage = { role: "user", content: "FOLLOWUP_MSG:重启恢复同一会话", timestamp: 4 };
+			const aAfterReboot = await coord
+				.streamSimple(
+					activeCtx.model!,
+					normalizeContext({ messages: [...msgsBeforeReboot, uAfterReboot] }),
+					{ sessionId: "pi-sess-dual-compact" },
+				)
+				.result();
+			assert.equal(aAfterReboot.responseId, originalAgySessionId, "重启后应走路径 1 恢复同一 AGY UUID");
+			const fullAfterReboot = [...msgsBeforeReboot, uAfterReboot, aAfterReboot];
+			projectedEntries = [
+				{ sourceEntry: { id: "cmp-1", type: "compaction" }, messages: [compactionSummaryUser] },
+				{ sourceEntry: { id: "e-a1", type: "message" }, messages: [a1] },
+				{ sourceEntry: { id: "e-u2", type: "message" }, messages: [u2] },
+				{ sourceEntry: { id: "e-a2", type: "message" }, messages: [a2] },
+				{ sourceEntry: { id: "e-u3", type: "message" }, messages: [uAfterReboot] },
+				{ sourceEntry: { id: "e-a3", type: "message" }, messages: [aAfterReboot] },
+			];
+			const rebootedLedger = getLedger();
+			assert.equal(
+				rebootedLedger.lastSyncedToPiCheckpointStepIdx,
+				10,
+				"P1-6 纯 anchor-only 隔离: 无任何 compaction 条目时也必须仅凭持久化锚点恢复 lastSyncedToPiCheckpointStepIdx=10",
+			);
+			rebootedLedger.usedTokens = 32_000;
+			rebootedLedger.lastObservedCheckpointStepIdx = 10;
+			rebootedLedger.backendCheckpoint = {
+				agySessionId: originalAgySessionId,
+				stepIdx: 10,
+				messageCount: fullAfterReboot.length,
+				transcriptDigest: computeTranscriptDigest(fullAfterReboot),
+				strictDigest: computeStrictCompactionDigest(fullAfterReboot),
+				summary: "NATIVE_CKPT_SUMMARY_V1",
+				provenForAutoCompact: true,
+			};
+			assert.equal(
+				await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("e-a1"), activeCtx),
+				undefined,
+				"P1-6 隔离测试: 其他全部条件均满足，仅因 stepIdx <= lastSyncedToPiCheckpointStepIdx 必须拒绝重复复用",
+			);
+			// 对照组：若去掉防重标记，同一输入立刻通过，严格证明上述拦截绝非假阳性
+			rebootedLedger.lastSyncedToPiCheckpointStepIdx = undefined;
+			const controlWithoutDedup = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("e-a1"),
+				activeCtx,
+			);
+			assert.ok(controlWithoutDedup?.compaction, "对照组: 无防重标记时同一输入必须通过，证明隔离有效");
+			coord.handleSessionCompactFailed(activeCtx);
+
+			// 7b. 纯 branch-only 路径隔离验证（还原 compaction 条目并删除 anchor 上的 lastSyncedToPiCheckpointStepIdx）
+			branchEntries.push(...savedCompactionEntries);
+			delete lastAnchorData!.lastSyncedToPiCheckpointStepIdx;
+			await coord.invalidatePiSession("pi-sess-dual-compact");
+			const aAfterBranchOnlyReboot = await coord
+				.streamSimple(
+					activeCtx.model!,
+					normalizeContext({ messages: [...msgsBeforeReboot, uAfterReboot] }),
+					{ sessionId: "pi-sess-dual-compact" },
+				)
+				.result();
+			assert.equal(aAfterBranchOnlyReboot.responseId, originalAgySessionId);
+			const branchOnlyLedger = getLedger();
+			assert.equal(
+				branchOnlyLedger.lastSyncedToPiCheckpointStepIdx,
+				10,
+				"P1-6: 即使锚点缺失 lastSyncedToPiCheckpointStepIdx，也必须从 branch compaction details 恢复防重水位",
+			);
+
+			// 8. P1-1 真实活跃工具循环中途压缩（4 条真实路径：压缩后立即 Esc / 宿主工具真实报错+Esc / 连续多 toolUse 正常完结 / P1-3 Operation aborted）
+			const midturnSessionId = "pi-sess-midturn-tool-compact";
+			let midturnEntries: Array<{
+				sourceEntry: { id: string; type: string };
+				messages: Array<UserMessage | AssistantMessage | ToolResultMessage>;
+			}> = [];
+			const midturnCtx = {
+				cwd: tmpRoot,
+				hasUI: false,
+				isProjectTrusted: () => true,
+				model: runtimeModel,
+				sessionManager: {
+					getSessionId: () => midturnSessionId,
+					getBranch: () => [],
+					buildSessionProjection: () => ({
+						entries: midturnEntries,
+						messages: midturnEntries.flatMap((pe) => pe.messages),
+					}),
+				},
+				ui: { setStatus() {}, notify() {} },
+			} as unknown as ExtensionContext;
+			coord.setActiveContext(midturnCtx);
+
+			// 8a. 工具循环中途压缩后立即 Esc -> 下轮续聊必须补发未送达的宿主工具结果（绝不静默丢失）
+			const mu1: UserMessage = { role: "user", content: "TRIGGER_MIDTURN_CHECKPOINT_TWO_TOOLS", timestamp: 100 };
+			const maTool1 = await coord
+				.streamSimple(runtimeModel, normalizeContext({ tools: hostTools, messages: [mu1] }), {
+					sessionId: midturnSessionId,
+				})
+				.result();
+			assert.equal(maTool1.stopReason, "toolUse", "应暂停在首个宿主工具调用");
+			const midturnAgySid = maTool1.responseId!;
+			const tc1 = maTool1.content.find((b): b is ToolCall => b.type === "toolCall")!;
+			assert.ok(tc1);
+			const unsentToolRes1: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: tc1.id,
+				toolName: tc1.name,
+				content: [{ type: "text", text: "UNSENT_HOST_TOOL_RESULT_SECRET_77" }],
+				isError: false,
+				timestamp: 101,
+			};
+			midturnEntries = [
+				{ sourceEntry: { id: "mt-u1", type: "message" }, messages: [mu1] },
+				{ sourceEntry: { id: "mt-a1", type: "message" }, messages: [maTool1] },
+				{ sourceEntry: { id: "mt-tr1", type: "message" }, messages: [unsentToolRes1] },
+			];
+			const midturnCompact = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("mt-a1"),
+				midturnCtx,
+			);
+			assert.ok(midturnCompact?.compaction);
+			assert.ok(midturnCompact.compaction.summary.includes("MIDTURN_TOOL_CKPT_V1"));
+			const midturnSummaryMsg: UserMessage = {
+				role: "user",
+				content: `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${midturnCompact.compaction.summary}\n</summary>`,
+				timestamp: 102,
+			};
+			midturnEntries = [
+				{ sourceEntry: { id: "mt-cmp1", type: "compaction" }, messages: [midturnSummaryMsg] },
+				{ sourceEntry: { id: "mt-a1", type: "message" }, messages: [maTool1] },
+				{ sourceEntry: { id: "mt-tr1", type: "message" }, messages: [unsentToolRes1] },
+			];
+			await coord.handleSessionCompact(
+				{
+					type: "session_compact",
+					fromExtension: true,
+					reason: "threshold",
+					willRetry: false,
+					compactionEntry: {
+						type: "compaction",
+						id: "mt-cmp1",
+						parentId: null,
+						timestamp: new Date().toISOString(),
+						summary: midturnCompact.compaction.summary,
+						firstKeptEntryId: "mt-a1",
+						tokensBefore: 512_000,
+						details: midturnCompact.compaction.details,
+					},
+				} as unknown as SessionCompactEvent,
+				midturnCtx,
+			);
+			// 压缩后立即按 Esc 中断活跃工具循环
+			coord.cancelActiveTurnForPiSession(midturnSessionId);
+			let afterMidturnEscPayload: unknown;
+			const uContinueEsc: UserMessage = { role: "user", content: "FOLLOWUP_MSG:continue after midturn esc", timestamp: 103 };
+			const aContinueEsc = await coord
+				.streamSimple(
+					runtimeModel,
+					normalizeContext({
+						tools: hostTools,
+						messages: [midturnSummaryMsg, maTool1, unsentToolRes1, uContinueEsc],
+					}),
+					{
+						sessionId: midturnSessionId,
+						onPayload: (payload) => {
+							afterMidturnEscPayload = payload;
+						},
+					},
+				)
+				.result();
+			assert.equal(aContinueEsc.stopReason, "stop");
+			assert.equal(aContinueEsc.responseId, midturnAgySid, "P1-1: 中途压缩后 Esc 续聊应原地复用原热会话");
+			assert.ok(
+				JSON.stringify(afterMidturnEscPayload).includes("UNSENT_HOST_TOOL_RESULT_SECRET_77"),
+				`P1-1: 中途压缩后立即 Esc 再续聊必须补发未送达的宿主工具结果，绝不得静默丢失，实际=${JSON.stringify(afterMidturnEscPayload)}`,
+			);
+
+			// 8b. 真实 Pi runToolCall() + createReadTool() 端到端链路集成验证（彻底消除手工拼装 ToolResultMessage）：
+			//     直接由本地 Pi 运行时产生真实 ENOENT 文件不存在错误与已取消信号下的真实 "Operation aborted" 结果，送入 TurnCoordinator 恢复链
+			const realPiReadTool = createReadTool(tmpRoot);
+			const runMidturnRealPiToolVariant = async (
+				variantSessionId: string,
+				mode: "enoent" | "aborted",
+			): Promise<{ originalSid: string; nextRes: AssistantMessage; payload: unknown; realErrText: string }> => {
+				let vEntries: Array<{
+					sourceEntry: { id: string; type: string };
+					messages: Array<UserMessage | AssistantMessage | ToolResultMessage>;
+				}> = [];
+				const vCtx = {
+					cwd: tmpRoot,
+					hasUI: false,
+					isProjectTrusted: () => true,
+					model: runtimeModel,
+					sessionManager: {
+						getSessionId: () => variantSessionId,
+						getBranch: () => [],
+						buildSessionProjection: () => ({
+							entries: vEntries,
+							messages: vEntries.flatMap((pe) => pe.messages),
+						}),
+					},
+					ui: { setStatus() {}, notify() {} },
+				} as unknown as ExtensionContext;
+				coord.setActiveContext(vCtx);
+				const vu1: UserMessage = { role: "user", content: "TRIGGER_MIDTURN_CHECKPOINT_TWO_TOOLS", timestamp: 150 };
+				const vaTool1 = await coord
+					.streamSimple(runtimeModel, normalizeContext({ tools: hostTools, messages: [vu1] }), {
+						sessionId: variantSessionId,
+					})
+					.result();
+				assert.equal(vaTool1.stopReason, "toolUse");
+				const vOrigSid = vaTool1.responseId!;
+				const vtc1 = vaTool1.content.find((b): b is ToolCall => b.type === "toolCall")!;
+
+				const abortCtrl = new AbortController();
+				if (mode === "aborted") {
+					abortCtrl.abort();
+				}
+				const missingFileCall: ToolCall = {
+					...vtc1,
+					name: "read",
+					arguments: { path: path.join(tmpRoot, "definitely-missing-file-for-e2e.txt") },
+				};
+				const realExecuted = await runToolCall(missingFileCall, {
+					assistantMessage: vaTool1,
+					context: normalizeContext({ tools: hostTools, messages: [vu1, vaTool1] }),
+					tools: [realPiReadTool],
+					signal: abortCtrl.signal,
+				});
+				assert.equal(realExecuted.isError, true, `真实 Pi runToolCall(${mode}) 必须返回 isError=true`);
+				const realErrText = realExecuted.result.content
+					.filter((c): c is { type: "text"; text: string } => c.type === "text")
+					.map((c) => c.text)
+					.join("\n");
+				const vErrTr: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: vtc1.id,
+					toolName: vtc1.name,
+					content: realExecuted.result.content,
+					isError: realExecuted.isError,
+					timestamp: 151,
+				};
+				vEntries = [
+					{ sourceEntry: { id: "v-u1", type: "message" }, messages: [vu1] },
+					{ sourceEntry: { id: "v-a1", type: "message" }, messages: [vaTool1] },
+					{ sourceEntry: { id: "v-tr1", type: "message" }, messages: [vErrTr] },
+				];
+				const vCmp = await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("v-a1"), vCtx);
+				assert.ok(vCmp?.compaction);
+				const vSum: UserMessage = {
+					role: "user",
+					content: `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${vCmp.compaction.summary}\n</summary>`,
+					timestamp: 152,
+				};
+				vEntries = [
+					{ sourceEntry: { id: "v-cmp", type: "compaction" }, messages: [vSum] },
+					{ sourceEntry: { id: "v-a1", type: "message" }, messages: [vaTool1] },
+					{ sourceEntry: { id: "v-tr1", type: "message" }, messages: [vErrTr] },
+				];
+				await coord.handleSessionCompact(
+					{
+						type: "session_compact",
+						fromExtension: true,
+						reason: "threshold",
+						willRetry: false,
+						compactionEntry: {
+							type: "compaction",
+							id: "v-cmp",
+							parentId: null,
+							timestamp: new Date().toISOString(),
+							summary: vCmp.compaction.summary,
+							firstKeptEntryId: "v-a1",
+							tokensBefore: 512_000,
+							details: vCmp.compaction.details,
+						},
+					} as unknown as SessionCompactEvent,
+					vCtx,
+				);
+				coord.cancelActiveTurnForPiSession(variantSessionId);
+				let capturedPayload: unknown;
+				const nextRes = await coord
+					.streamSimple(
+						runtimeModel,
+						normalizeContext({ tools: hostTools, messages: [vSum, vaTool1, vErrTr] }),
+						{
+							sessionId: variantSessionId,
+							onPayload: (p) => {
+								capturedPayload = p;
+							},
+						},
+					)
+					.result();
+				return { originalSid: vOrigSid, nextRes, payload: capturedPayload, realErrText };
+			};
+
+			// 真实 Pi runToolCall 产生 ENOENT（无新用户消息）-> 原地复用热会话并补发真实错误正文
+			const realErrRun = await runMidturnRealPiToolVariant("pi-sess-midturn-real-err-e2e", "enoent");
+			assert.ok(realErrRun.realErrText.includes("ENOENT"), `前置校验：真实 Pi read 工具报错应含 ENOENT，实际=${realErrRun.realErrText}`);
+			assert.equal(
+				realErrRun.nextRes.responseId,
+				realErrRun.originalSid,
+				"P1-1/P1-3 真实 Pi 集成: 真实宿主 ENOENT 报错（非取消）无新用户消息时应原地复用热会话补发错误",
+			);
+			assert.ok(
+				JSON.stringify(realErrRun.payload).includes("ENOENT"),
+				"P1-1/P1-3 真实 Pi 集成: 补发 payload 必须包含真实 Pi 工具错误正文",
+			);
+
+			// 真实 Pi runToolCall 在已取消信号下产生 "Operation aborted"（无新用户消息）-> 绝不原地复用旧 UUID 续跑
+			const opAbortRun = await runMidturnRealPiToolVariant("pi-sess-midturn-op-aborted-e2e", "aborted");
+			assert.equal(opAbortRun.realErrText.trim(), "Operation aborted", "前置校验：真实 Pi 取消工具必须输出 Operation aborted");
+			assert.notEqual(
+				opAbortRun.nextRes.responseId,
+				opAbortRun.originalSid,
+				'P1-3 真实 Pi 集成: 真实 Pi 宿主取消文本 "Operation aborted" 无新用户消息时绝不得原地复用热会话续跑',
+			);
+
+			// 8c. 工具循环中途压缩后继续执行第 2 个 toolUse 再正常 stop 完结 -> 原地保留同一 UUID 且最终前缀完全对齐
+			const midturnSession2 = "pi-sess-midturn-multi-tool";
+			let midturn2Entries: Array<{
+				sourceEntry: { id: string; type: string };
+				messages: Array<UserMessage | AssistantMessage | ToolResultMessage>;
+			}> = [];
+			const midturn2Ctx = {
+				cwd: tmpRoot,
+				hasUI: false,
+				isProjectTrusted: () => true,
+				model: runtimeModel,
+				sessionManager: {
+					getSessionId: () => midturnSession2,
+					getBranch: () => [],
+					buildSessionProjection: () => ({
+						entries: midturn2Entries,
+						messages: midturn2Entries.flatMap((pe) => pe.messages),
+					}),
+				},
+				ui: { setStatus() {}, notify() {} },
+			} as unknown as ExtensionContext;
+			coord.setActiveContext(midturn2Ctx);
+			const m2u1: UserMessage = { role: "user", content: "TRIGGER_MIDTURN_CHECKPOINT_TWO_TOOLS", timestamp: 200 };
+			const m2aTool1 = await coord
+				.streamSimple(runtimeModel, normalizeContext({ tools: hostTools, messages: [m2u1] }), {
+					sessionId: midturnSession2,
+				})
+				.result();
+			assert.equal(m2aTool1.stopReason, "toolUse");
+			const m2AgySid = m2aTool1.responseId!;
+			const m2tc1 = m2aTool1.content.find((b): b is ToolCall => b.type === "toolCall")!;
+			const m2tr1: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: m2tc1.id,
+				toolName: m2tc1.name,
+				content: [{ type: "text", text: "STEP1_RESULT_OK" }],
+				isError: false,
+				timestamp: 201,
+			};
+			midturn2Entries = [
+				{ sourceEntry: { id: "m2-u1", type: "message" }, messages: [m2u1] },
+				{ sourceEntry: { id: "m2-a1", type: "message" }, messages: [m2aTool1] },
+				{ sourceEntry: { id: "m2-tr1", type: "message" }, messages: [m2tr1] },
+			];
+			const m2Compact = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("m2-a1"),
+				midturn2Ctx,
+			);
+			assert.ok(m2Compact?.compaction);
+			assert.ok(m2Compact.compaction.summary.includes("MIDTURN_TOOL_CKPT_V1"));
+			const m2Summary: UserMessage = {
+				role: "user",
+				content: `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${m2Compact.compaction.summary}\n</summary>`,
+				timestamp: 202,
+			};
+			midturn2Entries = [
+				{ sourceEntry: { id: "m2-cmp", type: "compaction" }, messages: [m2Summary] },
+				{ sourceEntry: { id: "m2-a1", type: "message" }, messages: [m2aTool1] },
+				{ sourceEntry: { id: "m2-tr1", type: "message" }, messages: [m2tr1] },
+			];
+			await coord.handleSessionCompact(
+				{
+					type: "session_compact",
+					fromExtension: true,
+					reason: "threshold",
+					willRetry: false,
+					compactionEntry: {
+						type: "compaction",
+						id: "m2-cmp",
+						parentId: null,
+						timestamp: new Date().toISOString(),
+						summary: m2Compact.compaction.summary,
+						firstKeptEntryId: "m2-a1",
+						tokensBefore: 512_000,
+						details: m2Compact.compaction.details,
+					},
+				} as unknown as SessionCompactEvent,
+				midturn2Ctx,
+			);
+			// 压缩后恢复第 1 个工具结果 -> 模型接着产生第 2 个 toolUse
+			const m2aTool2 = await coord
+				.streamSimple(
+					runtimeModel,
+					normalizeContext({ tools: hostTools, messages: [m2Summary, m2aTool1, m2tr1] }),
+					{ sessionId: midturnSession2 },
+				)
+				.result();
+			assert.equal(m2aTool2.stopReason, "toolUse");
+			assert.equal(m2aTool2.responseId, m2AgySid);
+			const m2tc2 = m2aTool2.content.find((b): b is ToolCall => b.type === "toolCall")!;
+			const m2tr2: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: m2tc2.id,
+				toolName: m2tc2.name,
+				content: [{ type: "text", text: "STEP2_RESULT_OK" }],
+				isError: false,
+				timestamp: 203,
+			};
+			midturn2Entries.push(
+				{ sourceEntry: { id: "m2-a2", type: "message" }, messages: [m2aTool2] },
+				{ sourceEntry: { id: "m2-tr2", type: "message" }, messages: [m2tr2] },
+			);
+			const m2Final = await coord
+				.streamSimple(
+					runtimeModel,
+					normalizeContext({ tools: hostTools, messages: [m2Summary, m2aTool1, m2tr1, m2aTool2, m2tr2] }),
+					{ sessionId: midturnSession2 },
+				)
+				.result();
+			assert.equal(m2Final.stopReason, "stop");
+			assert.equal(m2Final.responseId, m2AgySid, "P1-1: 中途压缩后连续多步 toolUse 正常完结应全程保留同一热会话");
+			assert.ok(JSON.stringify(m2Final.content).includes("MIDTURN_TWO_TOOLS_DONE:STEP2_RESULT_OK"));
+			const m2Ledger = getLedger(midturnSession2);
+			const m2FullMsgs = [m2Summary, m2aTool1, m2tr1, m2aTool2, m2tr2, m2Final];
+			assert.equal(m2Ledger.syncedMessageCount, m2FullMsgs.length);
+			assert.equal(m2Ledger.syncedStrictDigest, computeStrictCompactionDigest(m2FullMsgs));
+
+			// 9. P2-4 运行期 TTL 过期自动扩容回归（直接从已降窗磁盘缓存 readCachedCatalog 创建运行期模型对象，验证重启首帧已降窗 256k 的模型在 8 天 TTL 过期后仍可自动扩容回 512k）：
+			coord.setActiveContext(activeCtx);
+			const ttlCacheRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-ttl-cached-model-"));
+			const ttlCacheEnv: NodeJS.ProcessEnv = { PI_CODING_AGENT_DIR: ttlCacheRoot };
+			try {
+				const ttlSid = "pi-sess-ttl-expand";
+				const authFpNow = (getLedger(midturnSession2) as unknown as { authFingerprint?: string }).authFingerprint!;
+				clearObservedModelLimits(authFpNow);
+				const seedHydrogen = getSeedModels().find((m) => m.id === "gemini-4-hydrogen")!;
+				writeCachedCatalog(
+					{
+						version: 1,
+						updatedAt: Date.now(),
+						authFingerprint: authFpNow,
+						models: [{ ...seedHydrogen, contextWindow: 512_000 }],
+						modelEfforts: { "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"] },
+						observedCheckpointCeilings: {
+							"gemini-4-hydrogen": { ceiling: 256_000, updatedAt: Date.now() },
+						},
+					},
+					ttlCacheEnv,
+				);
+				const hydratedSnap = readCachedCatalog(ttlCacheEnv, { authFingerprint: authFpNow });
+				assert.ok(hydratedSnap);
+				const cachedShrunkModel = hydratedSnap.models.find((m) => m.id === "gemini-4-hydrogen")! as unknown as Model<Api>;
+				// P2-2: 同时构造两个外部浅拷贝（模拟 Pi provider-composer 展开 definition 生成的新对象）：
+				// 1. earlyClone 在 TTL 过期前已刷新过；
+				// 2. lateFirstUseClone 在第 8 天 TTL 过期之后才首次被刷新，必须同样自动恢复 512k！
+				const earlyClone: Model<Api> = { ...cachedShrunkModel };
+				const lateFirstUseClone: Model<Api> = { ...cachedShrunkModel };
+				const customUnshrunkModel: Model<Api> = { ...cachedShrunkModel, contextWindow: 200_000 };
+				const customFresh200kModel: Model<Api> = {
+					...(seedHydrogen as unknown as Model<Api>),
+					contextWindow: 200_000,
+				};
+				assert.equal(cachedShrunkModel.contextWindow, 256_000, "前置校验：从已降窗缓存加载的模型对象初始即已降为 256k");
+
+				await coord
+					.streamSimple(cachedShrunkModel, normalizeContext({ messages: [{ role: "user", content: "FOLLOWUP_MSG:ttl-shrink", timestamp: 300 }] }), {
+						sessionId: ttlSid,
+					})
+					.result();
+				await coord
+					.streamSimple(earlyClone, normalizeContext({ messages: [{ role: "user", content: "FOLLOWUP_MSG:ttl-shrink-early-clone", timestamp: 300 }] }), {
+						sessionId: `${ttlSid}-early-clone`,
+					})
+					.result();
+				// P2-2 第五轮反例：自定义 200k 模型在活跃 256k TTL 期内首次使用，绝不得被误抬高至 256k，第 8 天也绝不得抬高至 512k！
+				await coord
+					.streamSimple(customUnshrunkModel, normalizeContext({ messages: [{ role: "user", content: "FOLLOWUP_MSG:ttl-custom-200k-in-ttl", timestamp: 300 }] }), {
+						sessionId: `${ttlSid}-custom-200k`,
+					})
+					.result();
+				await coord
+					.streamSimple(customFresh200kModel, normalizeContext({ messages: [{ role: "user", content: "FOLLOWUP_MSG:ttl-custom-fresh-200k-in-ttl", timestamp: 300 }] }), {
+						sessionId: `${ttlSid}-custom-fresh-200k`,
+					})
+					.result();
+				assert.equal(cachedShrunkModel.contextWindow, 256_000, "TTL 未过期时原件保持 256k");
+				assert.equal(earlyClone.contextWindow, 256_000, "TTL 未过期时早期克隆保持 256k");
+				assert.equal(
+					customUnshrunkModel.contextWindow,
+					200_000,
+					"P2-2 反例: 覆写为自定义 200k 的模型在 256k TTL 期内首次使用绝不得被误抬高至 256k",
+				);
+				assert.equal(
+					customFresh200kModel.contextWindow,
+					200_000,
+					"P2-2 反例: 独立构造的自定义 200k 模型在 256k TTL 期内首次使用绝不得被误抬高至 256k",
+				);
+
+				// 模拟 8 天后学习水位 TTL 自然过期
+				clearObservedModelLimits(authFpNow);
+				assert.equal(getObservedCheckpointCeiling(cachedShrunkModel.id, authFpNow), undefined);
+				recordObservedCheckpointCeiling(
+					cachedShrunkModel.id,
+					256_000,
+					Date.now() - OBSERVED_CHECKPOINT_CEILING_TTL_MS - 60_000,
+					authFpNow,
+				);
+				await coord
+					.streamSimple(cachedShrunkModel, normalizeContext({ messages: [{ role: "user", content: "FOLLOWUP_MSG:ttl-restore", timestamp: 301 }] }), {
+						sessionId: ttlSid,
+					})
+					.result();
+				await coord
+					.streamSimple(earlyClone, normalizeContext({ messages: [{ role: "user", content: "FOLLOWUP_MSG:ttl-restore-early", timestamp: 301 }] }), {
+						sessionId: `${ttlSid}-early-clone`,
+					})
+					.result();
+				await coord
+					.streamSimple(lateFirstUseClone, normalizeContext({ messages: [{ role: "user", content: "FOLLOWUP_MSG:ttl-restore-late-clone", timestamp: 301 }] }), {
+						sessionId: `${ttlSid}-late-clone`,
+					})
+					.result();
+				await coord
+					.streamSimple(customUnshrunkModel, normalizeContext({ messages: [{ role: "user", content: "FOLLOWUP_MSG:ttl-custom-200k", timestamp: 301 }] }), {
+						sessionId: `${ttlSid}-custom-200k`,
+					})
+					.result();
+				await coord
+					.streamSimple(customFresh200kModel, normalizeContext({ messages: [{ role: "user", content: "FOLLOWUP_MSG:ttl-custom-fresh-200k", timestamp: 301 }] }), {
+						sessionId: `${ttlSid}-custom-fresh-200k`,
+					})
+					.result();
+				assert.equal(
+					cachedShrunkModel.contextWindow,
+					512_000,
+					"P2-4: 从已降窗缓存创建的运行期模型在学习水位 TTL 过期后，无需重启模型即自动扩容恢复原始 512k 窗口",
+				);
+				assert.equal(
+					earlyClone.contextWindow,
+					512_000,
+					"P2-2: TTL 过期前使用过的浅拷贝模型对象过期后必须同样恢复 512k",
+				);
+				assert.equal(
+					lateFirstUseClone.contextWindow,
+					512_000,
+					"P2-2: TTL 过期后才首次使用的缓存模型浅拷贝对象也必须恢复至 512k 而非卡死在 256k",
+				);
+				assert.equal(
+					customUnshrunkModel.contextWindow,
+					200_000,
+					"P2-2 对照: 覆写为自定义 200k 的模型第 8 天绝不得被误扩容至 512k",
+				);
+				assert.equal(
+					customFresh200kModel.contextWindow,
+					200_000,
+					"P2-2 对照: 独立构造的自定义 200k 模型第 8 天绝不得被误扩容至 512k",
+				);
+			} finally {
+				fs.rmSync(ttlCacheRoot, { recursive: true, force: true });
+			}
+
+			// 10. 用户手动 /compact（reason="manual"）绝不拦截，并在 session_compact 后正常轮换新会话
+			coord.setActiveContext(activeCtx);
+			const manualProvided = await coord.tryProvideBackendCompactionForAutoCompact(
+				makeAutoCompactEvent("e-a3", 512_000, "manual"),
+				activeCtx,
+			);
+			assert.equal(manualProvided, undefined, "用户手动 /compact 不得被拦截");
+
+			await coord.handleSessionCompact(
+				{
+					type: "session_compact",
+					fromExtension: false,
+					reason: "manual",
+					willRetry: false,
+					compactionEntry: {
+						type: "compaction",
+						id: "cmp-2",
+						parentId: "cmp-1",
+						timestamp: new Date().toISOString(),
+						summary: "Manual user compaction summary",
+						firstKeptEntryId: "e-a3",
+						tokensBefore: 100_000,
+					},
+				} as unknown as SessionCompactEvent,
+				activeCtx,
+			);
+			const u3: UserMessage = { role: "user", content: "FOLLOWUP_MSG:手动压缩后新会话", timestamp: 5 };
+			const a3 = await coord
+				.streamSimple(activeCtx.model!, normalizeContext({ messages: [u3] }), {
+					sessionId: "pi-sess-dual-compact",
+				})
+				.result();
+			assert.equal(a3.stopReason, "stop");
+			assert.notEqual(a3.responseId, originalAgySessionId, "手动 /compact 后应正常轮换开启全新 AGY 会话");
+		} finally {
+			clearObservedModelLimits();
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("P1-9 路径 1 重连后按新连接能力重算 MCP 规格，且重连 acquire 失败时直接报错退出不落入死亡连接的路径 3", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-e2e-path1-reconnect-"));
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "pi-tools",
+			processPerSession: true,
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		};
+		const convDir = path.join(cfg.geminiDir, "antigravity-cli", "conversations");
+		fs.mkdirSync(convDir, { recursive: true });
+		const targetSid = "resume-reconnect-sid-1";
+		const dbPath = path.join(convDir, `${targetSid}.db`);
+		const db = new DatabaseSync(dbPath);
+		db.exec(`
+			CREATE TABLE trajectory_meta (key text PRIMARY KEY, value blob);
+			CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, status integer, step_payload blob, metadata blob);
+			CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+			CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+			CREATE TABLE parent_references (idx integer PRIMARY KEY, data blob);
+		`);
+		db.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 15, 3, ?)").run(Buffer.from("ok"));
+		db.prepare("INSERT INTO trajectory_meta (key, value) VALUES ('trajectory_metadata_blob', ?)").run(
+			Buffer.from("pi-bridge"),
+		);
+		db.close();
+
+		const dbCheckpoint = await captureSqliteCheckpoint(cfg, targetSid);
+		assert.ok(dbCheckpoint);
+
+		const u1: UserMessage = { role: "user", content: "earlier turn", timestamp: 1 };
+		const a1: AssistantMessage = {
+			role: "assistant",
+			api: "antigravity-acp",
+			provider: "antigravity",
+			model: TEST_MODEL.id,
+			content: [{ type: "text", text: "earlier reply" }],
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 2,
+		};
+		const u2: UserMessage = { role: "user", content: "reconnect check", timestamp: 3 };
+
+		const tools: Tool[] = [
+			{
+				name: "read",
+				description: "Read file",
+				parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } as unknown as Tool["parameters"],
+			},
+		];
+
+		const resumedMcpSpecs: unknown[] = [];
+		const makeFakeConn = (opts: {
+			httpCap: boolean;
+			failResumeAndDie?: boolean;
+			onPrompt?: (params: unknown) => void;
+		}) => {
+			let alive = true;
+			return {
+				get isAlive() {
+					return alive;
+				},
+				isAuthStale: false,
+				authFingerprint: "fp-test-1",
+				capabilities: {
+					sessionCapabilities: { resume: {} },
+					mcpCapabilities: { http: opts.httpCap },
+				},
+				trackSession() {},
+				notify() {},
+				async closeSessionSafe() {},
+				async request(method: string, params: unknown) {
+					if (method === "session/resume") {
+						resumedMcpSpecs.push((params as { mcpServers?: unknown }).mcpServers);
+						if (opts.failResumeAndDie) {
+							alive = false;
+							throw new Error("worker crashed during resume");
+						}
+						return {
+							sessionId: targetSid,
+							configOptions: [],
+							models: { availableModels: [] },
+						};
+					}
+					if (method === "session/set_config_option") {
+						return { configOptions: [] };
+					}
+					if (method === "session/prompt") {
+						opts.onPrompt?.(params);
+						return { stopReason: "end_turn" };
+					}
+					throw new Error(`unexpected method ${method}`);
+				},
+			};
+		};
+
+		let acquireIdx = 0;
+		const firstConn = makeFakeConn({ httpCap: true, failResumeAndDie: true });
+		const secondConn = makeFakeConn({ httpCap: false });
+		const fakePm = {
+			setHandlers() {},
+			markConnectionAuthStale() {},
+			async invalidateForAuthRefresh() {},
+			async disposeAll() {},
+			async acquire() {
+				acquireIdx++;
+				if (acquireIdx === 1) return firstConn;
+				if (acquireIdx === 2) return secondConn;
+				throw new Error("acquire failed on reconnect");
+			},
+		} as unknown as AcpProcessManager;
+
+		const coord = new TurnCoordinator(
+			createStubPiApi(),
+			fakePm,
+			new AgyTurnMirrorBroker(),
+			cfg,
+		);
+		const reqCtx = normalizeContext({ tools, messages: [u1, a1, u2] });
+		const mountDigest = (
+			coord as unknown as { computeCustomizationMount: (m: unknown[], cwd: string) => { mountDigest: string } }
+		).computeCustomizationMount(reqCtx.messages, tmpRoot).mountDigest;
+		const branchEntries: SessionEntry[] = [
+			{
+				type: "custom",
+				id: "anc-1",
+				parentId: null,
+				timestamp: new Date().toISOString(),
+				customType: AGY_SESSION_ANCHOR_CUSTOM_TYPE,
+				data: {
+					version: 1,
+					agySessionId: targetSid,
+					toolMode: "pi-tools",
+					transcriptDigest: computeTranscriptDigest([u1, a1]),
+					messageCount: 2,
+					mountDigest,
+					toolsDigest: "",
+					dbCheckpoint,
+				},
+			} as unknown as SessionEntry,
+		];
+		coord.setActiveContext({
+			cwd: tmpRoot,
+			hasUI: false,
+			isProjectTrusted: () => true,
+			model: { ...TEST_MODEL },
+			sessionManager: {
+				getSessionId: () => "pi-sess-reconnect-mcp",
+				getBranch: () => branchEntries,
+			},
+			ui: { setStatus() {}, notify() {} },
+		} as unknown as ExtensionContext);
+
+		try {
+			// 1. 首个支持 HTTP MCP 的 worker 死亡 -> 重获取不支持 HTTP MCP 的第 2 个 worker，重算后的 mcpServers 必须切换为 stdio 而非沿用 HTTP
+			const res = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [u1, a1, u2] }), {
+					sessionId: "pi-sess-reconnect-mcp",
+				})
+				.result();
+			assert.equal(res.stopReason, "stop", `unexpected error: ${res.errorMessage ?? ""}`);
+			assert.equal(resumedMcpSpecs.length, 2, "应发起两次 session/resume（首次失败 + 重连重试）");
+			const firstSpecs = resumedMcpSpecs[0] as Array<{ type?: string; url?: string }>;
+			const secondSpecs = resumedMcpSpecs[1] as Array<{ type?: string; command?: string; url?: string }>;
+			assert.equal(firstSpecs[0]?.type, "http", "首次连接支持 HTTP 时应发送 HTTP MCP 规格");
+			assert.equal(secondSpecs[0]?.type, "stdio", "重连连接不支持 HTTP 时必须重算为 Stdio MCP 规格");
+			assert.ok(typeof secondSpecs[0]?.command === "string", "重算后的 Stdio MCP 规格应包含 command");
+			assert.equal(
+				(coord as unknown as { ledgers: Map<string, { useHttpMcp: boolean }> }).ledgers.get(
+					"pi-sess-reconnect-mcp",
+				)?.useHttpMcp,
+				false,
+				"新 ledger.useHttpMcp 必须与重连后连接能力一致",
+			);
+
+			// 2. 重连 acquire 本身失败时必须直接失败退出，绝不携带死亡连接落入路径 3
+			await coord.invalidatePiSession("pi-sess-reconnect-mcp");
+			const deadConn2 = makeFakeConn({ httpCap: true, failResumeAndDie: true });
+			let acquireErrIdx = 0;
+			(fakePm as unknown as { acquire: () => Promise<unknown> }).acquire = async () => {
+				acquireErrIdx++;
+				if (acquireErrIdx === 1) return deadConn2;
+				throw new Error("REACQUIRE_PROCESS_FAILED_EXPLICIT");
+			};
+			const failRes = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [u1, a1, u2] }), {
+					sessionId: "pi-sess-reconnect-mcp",
+				})
+				.result();
+			assert.equal(failRes.stopReason, "error");
+			assert.match(failRes.errorMessage ?? "", /REACQUIRE_PROCESS_FAILED_EXPLICIT/);
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -6542,6 +9547,997 @@ describe("hybrid 模式下 AGY ask_question Elicitation 端到端闭环", () => 
 			assert.equal(selectQueue.length, 0);
 			assert.equal(inputQueue.length, 0);
 		} finally {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		}
+	});
+});
+
+/**
+ * 轻量高保真模拟 `agy acp` 服务端，覆盖 TurnCoordinator 复审专项回归：
+ * 真实写入 SQLite step_type=14/15(f7)/23/132(f5.f4.f2)、支持 HTTP MCP 挂起/结算、切入失败重试、取消隔离与 usage_update。
+ */
+function writeReviewRegressionMockAgy(dir: string): string {
+	const scriptPath = path.join(dir, "mock-agy-review.mjs");
+	const scriptSource = `#!/usr/bin/env node
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as readline from "node:readline";
+import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+
+const mockRootDir = path.dirname(fileURLToPath(import.meta.url));
+const sessions = new Map();
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+function encV(n) {
+  const out = [];
+  let v = n;
+  while (v >= 0x80) {
+    out.push((v & 0x7f) | 0x80);
+    v = Math.floor(v / 128);
+  }
+  out.push(v);
+  return out;
+}
+
+function bytesF(fn, val) {
+  const b = Buffer.isBuffer(val) ? val : Buffer.from(val, "utf8");
+  return Buffer.concat([Buffer.from([...encV((fn << 3) | 2), ...encV(b.length)]), b]);
+}
+
+function mkUsage(inp, cacheRead, outp) {
+  const inner = Buffer.from([
+    ...encV((2 << 3) | 0), ...encV(inp),
+    ...encV((3 << 3) | 0), ...encV(outp),
+    ...encV((5 << 3) | 0), ...encV(cacheRead)
+  ]);
+  return Buffer.from([...encV((9 << 3) | 2), ...encV(inner.length), ...inner]);
+}
+
+function mkUserInput(blocks) {
+  const textJoined = (Array.isArray(blocks) ? blocks : [])
+    .filter((b) => b && b.type === "text" && typeof b.text === "string" && b.text.length > 0)
+    .map((b) => b.text)
+    .join("\\n");
+  const f19Inner = textJoined.length > 0 ? bytesF(2, textJoined) : Buffer.alloc(0);
+  return Buffer.concat([
+    Buffer.from([...encV((1 << 3) | 0), ...encV(14), ...encV((4 << 3) | 0), ...encV(3)]),
+    bytesF(19, f19Inner)
+  ]);
+}
+
+function mkPlannerText(text) {
+  const f20 = bytesF(20, bytesF(1, text));
+  return Buffer.concat([
+    Buffer.from([...encV((1 << 3) | 0), ...encV(15), ...encV((4 << 3) | 0), ...encV(3)]),
+    f20
+  ]);
+}
+
+function mkPlannerTool(toolCallId, toolName) {
+  const tcInner = Buffer.concat([bytesF(1, toolCallId), bytesF(2, toolName)]);
+  const f20 = bytesF(20, bytesF(7, tcInner));
+  return Buffer.concat([
+    Buffer.from([...encV((1 << 3) | 0), ...encV(15), ...encV((4 << 3) | 0), ...encV(3)]),
+    f20
+  ]);
+}
+
+function mkTool132(toolCallId, toolName, outputText) {
+  const meta = bytesF(4, Buffer.concat([bytesF(1, toolCallId), bytesF(2, toolName)]));
+  const f140 = bytesF(2, bytesF(1, outputText));
+  return Buffer.concat([bytesF(5, meta), bytesF(140, f140)]);
+}
+
+function mkCheckpoint(summaryText) {
+  return bytesF(30, bytesF(5, "<summary>\\n" + summaryText + "\\n</summary>"));
+}
+
+function dbPathFor(sessionId) {
+  return path.join(mockRootDir, ".gemini", "antigravity-cli", "conversations", sessionId + ".db");
+}
+
+function seedDb(sessionId) {
+  const convDir = path.join(mockRootDir, ".gemini", "antigravity-cli", "conversations");
+  fs.mkdirSync(convDir, { recursive: true });
+  const db = new DatabaseSync(dbPathFor(sessionId));
+  db.exec(\`
+    PRAGMA user_version = 1;
+    CREATE TABLE IF NOT EXISTS trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+    CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob, task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS executor_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE IF NOT EXISTS parent_references (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (id text PRIMARY KEY DEFAULT "main", data blob);
+    CREATE TABLE IF NOT EXISTS battle_mode_infos (idx integer PRIMARY KEY, data blob);
+  \`);
+  db.prepare("INSERT OR REPLACE INTO trajectory_meta VALUES (?, ?, 4, 17)").run(sessionId, sessionId);
+  const blob = Buffer.from("mock-meta:pi-bridge:" + sessionId, "utf8");
+  db.prepare("INSERT OR REPLACE INTO trajectory_metadata_blob VALUES ('main', ?)").run(blob);
+  db.close();
+}
+
+function appendSteps(sessionId, items) {
+  const p = dbPathFor(sessionId);
+  if (!fs.existsSync(p)) seedDb(sessionId);
+  const db = new DatabaseSync(p);
+  const maxRow = db.prepare("SELECT COALESCE(MAX(idx), -1) AS m FROM steps").get();
+  let nextIdx = (typeof maxRow?.m === "number" ? maxRow.m : -1) + 1;
+  const stmt = db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, ?, 3, ?, ?)");
+  for (const item of items) {
+    stmt.run(nextIdx++, item.stepType, item.payload ?? null, item.metadata ?? null);
+  }
+  db.close();
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          mcpCapabilities: { http: true },
+          sessionCapabilities: { resume: {}, close: {}, list: {}, load: {}, additionalDirectories: {} }
+        },
+        agentInfo: { name: "Mock Review AGY", version: "1.5.13" }
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    const sessionId = crypto.randomUUID();
+    const mcpHttp = (msg.params?.mcpServers || []).find((s) => s.type === "http");
+    sessions.set(sessionId, { mcpHttp, deferredFailCount: 0 });
+    seedDb(sessionId);
+    if (mcpHttp) {
+      const authHeader = mcpHttp.headers?.[0]?.value || "";
+      await fetch(mcpHttp.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: authHeader },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } })
+      });
+      await fetch(mcpHttp.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: authHeader },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })
+      });
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId,
+        models: { availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }] },
+        configOptions: [
+          { id: "model", name: "Model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+          { id: "thought_level", name: "Thinking", type: "select", currentValue: "high", options: [{ value: "high", name: "High" }] }
+        ]
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/resume") {
+    const resumeSid = msg.params?.sessionId;
+    const mcpHttp = (msg.params?.mcpServers || []).find((s) => s.type === "http");
+    const prev = sessions.get(resumeSid) || { deferredFailCount: 0 };
+    sessions.set(resumeSid, { ...prev, mcpHttp });
+    if (mcpHttp) {
+      const authHeader = mcpHttp.headers?.[0]?.value || "";
+      await fetch(mcpHttp.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: authHeader },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} })
+      });
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: resumeSid,
+        models: { availableModels: [{ modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }] },
+        configOptions: [
+          { id: "model", name: "Model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] }
+        ]
+      }
+    });
+    return;
+  }
+
+  if (msg.method === "session/set_config_option" || msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    const sess = sessions.get(msg.params?.sessionId);
+    if (sess?.cancelTimer) {
+      clearTimeout(sess.cancelTimer);
+      sess.cancelTimer = undefined;
+    }
+    if (sess?.cancelablePromptId !== undefined) {
+      const pid = sess.cancelablePromptId;
+      sess.cancelablePromptId = undefined;
+      send({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled" } });
+    }
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const { sessionId, prompt } = msg.params;
+    const sess = sessions.get(sessionId) || {};
+    const allText = (prompt || []).filter((b) => b.type === "text").map((b) => b.text).join("\\n");
+    const lastText = prompt?.[prompt.length - 1]?.text || "";
+
+    if (lastText.startsWith("TOOL_TURN:") && sess.mcpHttp) {
+      const authHeader = sess.mcpHttp.headers?.[0]?.value || "";
+      sess.cancelablePromptId = msg.id;
+      appendSteps(sessionId, [
+        { stepType: 14, payload: mkUserInput(prompt) },
+        { stepType: 15, payload: mkPlannerTool("review_mcp_tc_1", "mcp_pi_tools_read"), metadata: mkUsage(1000, 10000, 200) }
+      ]);
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "review_mcp_tc_1", title: "mcp_pi_tools_read" } }
+      });
+      void (async () => {
+        const res = await fetch(sess.mcpHttp.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: authHeader },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 701,
+            method: "tools/call",
+            params: { name: "read", arguments: { path: "review.ts" }, _meta: { "antigravity.google/root_conversation_id": sessionId } }
+          })
+        }).then((r) => r.json());
+        if (sess.cancelablePromptId !== msg.id) return;
+        const outText = (res?.result?.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\\n");
+        const reply = "TOOL_DONE:" + outText;
+        appendSteps(sessionId, [
+          { stepType: 132, payload: mkTool132("review_mcp_tc_1", "mcp_pi_tools_read", outText) },
+          { stepType: 15, payload: mkPlannerText(reply), metadata: mkUsage(1200, 11000, 180) }
+        ]);
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "usage_update", used: 12380, size: 512000 } }
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } }
+        });
+        sess.cancelablePromptId = undefined;
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 1200, outputTokens: 180 } } });
+      })();
+      return;
+    }
+
+    if (lastText === "DEFERRED_FAIL_TOOL" && sess.mcpHttp) {
+      const authHeader = sess.mcpHttp.headers?.[0]?.value || "";
+      sess.cancelablePromptId = msg.id;
+      appendSteps(sessionId, [
+        { stepType: 14, payload: mkUserInput(prompt) },
+        { stepType: 15, payload: mkPlannerTool("deferred_tc_1", "mcp_pi_tools_read"), metadata: mkUsage(500, 5000, 100) }
+      ]);
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "deferred_tc_1", title: "mcp_pi_tools_read" } }
+      });
+      void (async () => {
+        try {
+          await fetch(sess.mcpHttp.url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: authHeader },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 702,
+              method: "tools/call",
+              params: { name: "read", arguments: { path: "big.txt" }, _meta: { "antigravity.google/root_conversation_id": sessionId } }
+            })
+          });
+        } catch {}
+        // 等待 coordinator 因 >9.2KB 文本发起 session/cancel 切入
+      })();
+      return;
+    }
+
+    if (allText.includes("BIG_SECRET_PAYLOAD_999")) {
+      sess.deferredFailCount = (sess.deferredFailCount || 0) + 1;
+      if (sess.deferredFailCount === 1) {
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32603, message: "simulated transient 500 during deferred cut-in" }
+        });
+        return;
+      }
+      const reply = "RETRY_RECEIVED:true";
+      appendSteps(sessionId, [
+        { stepType: 14, payload: mkUserInput(prompt) },
+        { stepType: 15, payload: mkPlannerText(reply), metadata: mkUsage(1500, 6000, 120) }
+      ]);
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } }
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (lastText.startsWith("CHECKPOINT_TURN:")) {
+      const parts = lastText.split(":");
+      const sumTag = parts[1] || "SUM";
+      const mode = parts[2] || "LOW_USAGE";
+      const triggerInput = mode === "CEIL_128K" ? 8000 : 5170;
+      const triggerCache = mode === "CEIL_128K" ? 120000 : 508830;
+      const postUsed = mode === "HIGH_USAGE" ? 480000 : 28000;
+      const reply = "CKPT_REPLY:" + sumTag;
+      appendSteps(sessionId, [
+        { stepType: 14, payload: mkUserInput(prompt) },
+        { stepType: 23, payload: mkCheckpoint(sumTag + " summary body"), metadata: mkUsage(triggerInput, triggerCache, 1000) },
+        { stepType: 15, payload: mkPlannerText(reply), metadata: mkUsage(1000, postUsed - 1200, 200) }
+      ]);
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "usage_update", used: postUsed, size: 512000 } }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } }
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 1000, outputTokens: 200 } } });
+      return;
+    }
+
+    if (lastText === "SLOW_MAIN_TASK") {
+      sess.cancelablePromptId = msg.id;
+      sess.cancelTimer = setTimeout(() => {
+        if (sess.cancelablePromptId !== msg.id) return;
+        sess.cancelablePromptId = undefined;
+        sess.cancelTimer = undefined;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "MAIN_OK" } } }
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 120);
+      return;
+    }
+
+    if (allText.includes("AUX_SLOW_TASK")) {
+      sess.cancelablePromptId = msg.id;
+      sess.cancelTimer = setTimeout(() => {
+        if (sess.cancelablePromptId !== msg.id) return;
+        sess.cancelablePromptId = undefined;
+        sess.cancelTimer = undefined;
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "AUX_FINISHED_LATE" } } }
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 300);
+      return;
+    }
+
+    if (lastText === "CUSTOM_USAGE_1M") {
+      const reply = "USAGE_1M_OK";
+      appendSteps(sessionId, [
+        { stepType: 14, payload: mkUserInput(prompt) },
+        { stepType: 15, payload: mkPlannerText(reply), metadata: mkUsage(1000, 9000, 100) }
+      ]);
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "usage_update", used: 10000, size: 1048576 } }
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } }
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    const reply = "REPLY:" + lastText.slice(-40);
+    appendSteps(sessionId, [
+      { stepType: 14, payload: mkUserInput(prompt) },
+      { stepType: 15, payload: mkPlannerText(reply), metadata: mkUsage(1000, 4000, 150) }
+    ]);
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId, update: { sessionUpdate: "usage_update", used: 5150, size: 512000 } }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 1000, outputTokens: 150 } } });
+  }
+});
+`;
+	fs.writeFileSync(scriptPath, scriptSource, { mode: 0o755 });
+	if (process.platform === "win32") {
+		const cmdWrapper = path.join(dir, "mock-agy-review.cmd");
+		fs.writeFileSync(cmdWrapper, `@node "${scriptPath}" %*\r\n`);
+		return cmdWrapper;
+	}
+	return scriptPath;
+}
+
+describe("TurnCoordinator 复审专项回归 (P0-3 / P1-1 / P1-2 / P1-4 / P1-5 / P1-14 / P2-4 / P2-5)", () => {
+	it("覆盖异步插队护栏、工具循环/二次压缩/路径3重建连续性、延迟切入失败重试、辅助取消隔离、路径1超长分叉与窗口/检查点边界", async () => {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-review-coord-"));
+		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const cacheDir = path.join(tmpRoot, "agent-dir");
+		process.env.PI_CODING_AGENT_DIR = cacheDir;
+		clearObservedModelLimits();
+
+		const binPath = writeReviewRegressionMockAgy(tmpRoot);
+		const geminiDir = path.join(tmpRoot, ".gemini");
+		const cfg: BridgeConfig = {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode: "pi-tools",
+			agyBin: binPath,
+			geminiDir,
+		};
+		const hostTools: Tool[] = [
+			{
+				name: "read",
+				description: "Read file",
+				parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } as never,
+			},
+		];
+
+		const appendedEntries: Array<{ customType: string; data: unknown }> = [];
+		const branchEntriesBySession = new Map<string, SessionEntry[]>();
+		const projectedBySession = new Map<
+			string,
+			Array<{ sourceEntry: { id: string; type: string }; messages: Array<UserMessage | AssistantMessage | ToolResultMessage> }>
+		>();
+		const piApi = {
+			...createStubPiApi(),
+			appendEntry(customType: string, data: unknown) {
+				appendedEntries.push({ customType, data });
+				const activeSid = activeSessionId;
+				const list = branchEntriesBySession.get(activeSid) ?? [];
+				list.push({
+					type: "custom",
+					id: `anc-${list.length + 1}`,
+					parentId: null,
+					timestamp: new Date().toISOString(),
+					customType,
+					data,
+				} as unknown as SessionEntry);
+				branchEntriesBySession.set(activeSid, list);
+			},
+		} as unknown as ExtensionAPI;
+
+		let activeSessionId = "pi-rev-p03";
+		let activeCwd = tmpRoot;
+		const makeCtxFor = (sid: string, model: Model<Api>, cwdOverride?: string): ExtensionContext =>
+			({
+				cwd: cwdOverride ?? activeCwd,
+				hasUI: false,
+				isProjectTrusted: () => true,
+				model,
+				sessionManager: {
+					getSessionId: () => sid,
+					getBranch: () => branchEntriesBySession.get(sid) ?? [],
+					buildSessionProjection: () => {
+						const entries = projectedBySession.get(sid) ?? [];
+						return { entries, messages: entries.flatMap((e) => e.messages) };
+					},
+				},
+				ui: { setStatus() {}, notify() {} },
+			}) as unknown as ExtensionContext;
+
+		const makeAutoCompactEvent = (firstKeptEntryId: string, tokensBefore = 512_000): SessionBeforeCompactEvent =>
+			({
+				type: "session_before_compact",
+				reason: "threshold",
+				preparation: { firstKeptEntryId, tokensBefore },
+				branchEntries: [],
+				signal: new AbortController().signal,
+			}) as unknown as SessionBeforeCompactEvent;
+
+		const coord = new TurnCoordinator(piApi, new AcpProcessManager(), new AgyTurnMirrorBroker(), cfg);
+		const getLedger = (sid: string) =>
+			(
+				coord as unknown as {
+					ledgers: Map<
+						string,
+						{
+							agySessionId: string;
+							syncedMessageCount: number;
+							syncedStrictDigest: string;
+							initialReplayPending: boolean;
+							usedTokens?: number;
+							lastSyncedToPiCheckpointStepIdx?: number;
+							failedTurnSyncedPrefix?: { messageCount: number; lastAssistantToolCallIds?: string[] };
+							verifiedStepBoundaries: Array<{ maxStepIdx: number; messageCount: number; strictDigest: string }>;
+							backendCheckpoint?: {
+								agySessionId: string;
+								stepIdx: number;
+								messageCount: number;
+								transcriptDigest: string;
+								strictDigest?: string;
+								summary?: string;
+								provenForAutoCompact?: boolean;
+								detectedInCurrentStep?: boolean;
+							};
+						}
+					>;
+				}
+			).ledgers.get(sid);
+
+		try {
+			// --- 1. P0-3: 本轮期间异步插队未送达消息时，persistTurnAnchor 必须拒绝推进 syncedMessageCount 且绝不伪造边界或落盘 ---
+			activeSessionId = "pi-rev-p03";
+			coord.setActiveContext(makeCtxFor(activeSessionId, TEST_MODEL));
+			const p03U1: UserMessage = { role: "user", content: "NORMAL_TURN:T1", timestamp: 1 };
+			const p03A1 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools: hostTools, messages: [p03U1] }), { sessionId: activeSessionId })
+				.result();
+			await coord.persistTurnAnchor([p03U1, p03A1], activeSessionId);
+			const p03U2: UserMessage = { role: "user", content: "NORMAL_TURN:T2", timestamp: 2 };
+			const p03A2 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools: hostTools, messages: [p03U1, p03A1, p03U2] }), { sessionId: activeSessionId })
+				.result();
+			const appendedBeforeMid = appendedEntries.length;
+			const injectedMid: UserMessage = { role: "user", content: "ASYNC_EXTENSION_INJECTED_MID_TURN", timestamp: 2 };
+			await coord.persistTurnAnchor([p03U1, p03A1, p03U2, injectedMid, p03A2], activeSessionId);
+			const p03Ledger = getLedger(activeSessionId)!;
+			assert.equal(p03Ledger.syncedMessageCount, 4, "P0-3: 插队快照长度失配时绝不得把 syncedMessageCount 推进到 5");
+			assert.equal(appendedEntries.length, appendedBeforeMid, "P0-3: 失真快照绝不得落盘新锚点");
+			assert.equal(
+				p03Ledger.verifiedStepBoundaries.some((b) => b.messageCount === 5),
+				false,
+				"P0-3: 绝不得登记包含未送达插队消息的边界",
+			);
+			// 正向对照：传入真实 [U1, A1, U2, A2] 立即落盘并登记边界
+			await coord.persistTurnAnchor([p03U1, p03A1, p03U2, p03A2], activeSessionId);
+			assert.equal(appendedEntries.length, appendedBeforeMid + 1);
+			assert.ok(p03Ledger.verifiedStepBoundaries.some((b) => b.messageCount === 4));
+
+			// --- 2. P1-1 (a) + (b): 工具循环后不断链 + 原生压缩保活后同热会话第 2 次原生压缩 ---
+			activeSessionId = "pi-rev-p11-tool";
+			const p11Model: Model<Api> = { ...TEST_MODEL, contextWindow: 512_000 };
+			const p11Ctx = makeCtxFor(activeSessionId, p11Model);
+			coord.setActiveContext(p11Ctx);
+			const tU1: UserMessage = { role: "user", content: "TOOL_TURN:R1", timestamp: 10 };
+			const tStep1 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [tU1] }), { sessionId: activeSessionId })
+				.result();
+			assert.equal(tStep1.stopReason, "toolUse");
+			const tTc = tStep1.content.find((b): b is ToolCall => b.type === "toolCall")!;
+			const tTr: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: tTc.id,
+				toolName: tTc.name,
+				content: [{ type: "text", text: "READ_CONTENT_V1" }],
+				isError: false,
+				timestamp: 11,
+			};
+			const tStep2 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [tU1, tStep1, tTr] }), { sessionId: activeSessionId })
+				.result();
+			assert.equal(tStep2.stopReason, "stop");
+			const p11AgySid = tStep2.responseId!;
+			const p11Ledger = getLedger(activeSessionId)!;
+			assert.ok(
+				p11Ledger.verifiedStepBoundaries.some((b) => b.messageCount === 2) &&
+					p11Ledger.verifiedStepBoundaries.some((b) => b.messageCount === 4),
+				"P1-1(a): 工具循环的中间 toolUse 步与最终 stop 步都必须登记已验证边界",
+			);
+			const tU2: UserMessage = { role: "user", content: "CHECKPOINT_TURN:CKPT_AFTER_TOOL:LOW_USAGE", timestamp: 12 };
+			const tA2 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [tU1, tStep1, tTr, tStep2, tU2] }), {
+					sessionId: activeSessionId,
+				})
+				.result();
+			assert.equal(tA2.stopReason, "stop");
+			projectedBySession.set(activeSessionId, [
+				{ sourceEntry: { id: "t-u1", type: "message" }, messages: [tU1] },
+				{ sourceEntry: { id: "t-a1", type: "message" }, messages: [tStep1] },
+				{ sourceEntry: { id: "t-tr1", type: "message" }, messages: [tTr] },
+				{ sourceEntry: { id: "t-a1b", type: "message" }, messages: [tStep2] },
+				{ sourceEntry: { id: "t-u2", type: "message" }, messages: [tU2] },
+				{ sourceEntry: { id: "t-a2", type: "message" }, messages: [tA2] },
+			]);
+			const firstCompact = await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("t-a2"), p11Ctx);
+			assert.ok(
+				firstCompact?.compaction?.summary.includes("CKPT_AFTER_TOOL"),
+				"P1-1(a): 经历工具调用循环后的下一轮触发 step_type=23 必须成功证明连续性并拦截压缩",
+			);
+			const firstCompactionData = firstCompact!.compaction!;
+			// 执行第 1 次原地保活压缩
+			const sumMsg1: UserMessage = {
+				role: "user",
+				content: `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${firstCompactionData.summary}\n</summary>`,
+				timestamp: 13,
+			};
+			projectedBySession.set(activeSessionId, [
+				{ sourceEntry: { id: "t-cmp1", type: "compaction" }, messages: [sumMsg1] },
+				{ sourceEntry: { id: "t-a2", type: "message" }, messages: [tA2] },
+			]);
+			await coord.handleSessionCompact(
+				{
+					type: "session_compact",
+					fromExtension: true,
+					reason: "threshold",
+					willRetry: false,
+					compactionEntry: {
+						type: "compaction",
+						id: "t-cmp1",
+						parentId: null,
+						timestamp: new Date().toISOString(),
+						summary: firstCompactionData.summary,
+						firstKeptEntryId: "t-a2",
+						tokensBefore: 512_000,
+						details: firstCompactionData.details,
+					},
+				} as unknown as SessionCompactEvent,
+				p11Ctx,
+			);
+			assert.equal(p11Ledger.verifiedStepBoundaries.length, 1, "P1-1(b): 保活重对齐后必须建立新坐标系原点边界");
+			assert.equal(p11Ledger.verifiedStepBoundaries[0].messageCount, 2);
+			// 同一热会话再次触发第 2 次原生压缩
+			const tU3: UserMessage = { role: "user", content: "CHECKPOINT_TURN:CKPT_SECOND_CYCLE:LOW_USAGE", timestamp: 14 };
+			const tA3 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [sumMsg1, tA2, tU3] }), {
+					sessionId: activeSessionId,
+				})
+				.result();
+			assert.equal(tA3.responseId, p11AgySid, "P1-1(b): 第 1 次原生压缩后必须原地保留同一热会话");
+			projectedBySession.set(activeSessionId, [
+				{ sourceEntry: { id: "t-cmp1", type: "compaction" }, messages: [sumMsg1] },
+				{ sourceEntry: { id: "t-a2", type: "message" }, messages: [tA2] },
+				{ sourceEntry: { id: "t-u3", type: "message" }, messages: [tU3] },
+				{ sourceEntry: { id: "t-a3", type: "message" }, messages: [tA3] },
+			]);
+			const secondCompact = await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("t-a3"), p11Ctx);
+			assert.ok(
+				secondCompact?.compaction?.summary.includes("CKPT_SECOND_CYCLE"),
+				"P1-1(b): 同一热会话原地保活后第 2 次触发 step_type=23 必须再次成功证明连续性并拦截压缩",
+			);
+
+			// --- 3. P1-1 (c): 路径 3 重建会话首轮建立新基线，第 2 轮触发压缩可正常证明连续性 ---
+			activeSessionId = "pi-rev-p11-p3";
+			coord.setActiveContext(makeCtxFor(activeSessionId, p11Model, tmpRoot));
+			const p3U1: UserMessage = { role: "user", content: "NORMAL_TURN:P3_T1", timestamp: 20 };
+			const p3A1 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [p3U1] }), { sessionId: activeSessionId })
+				.result();
+			const rebuiltCwd = path.join(tmpRoot, "p3-rebuilt-cwd");
+			fs.mkdirSync(rebuiltCwd, { recursive: true });
+			const p3Ctx2 = makeCtxFor(activeSessionId, p11Model, rebuiltCwd);
+			coord.setActiveContext(p3Ctx2);
+			const p3U2: UserMessage = { role: "user", content: "NORMAL_TURN:P3_T2", timestamp: 21 };
+			const p3A2 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [p3U1, p3A1, p3U2] }), { sessionId: activeSessionId })
+				.result();
+			assert.notEqual(p3A2.responseId, p3A1.responseId, "P1-1(c): cwd 切换应触发路径 3 重建");
+			await coord.persistTurnAnchor([p3U1, p3A1, p3U2, p3A2], activeSessionId);
+			assert.ok(
+				getLedger(activeSessionId)!.verifiedStepBoundaries.some((b) => b.messageCount === 4),
+				"P1-1(c): 路径 3 重建首轮完成后必须建立新会话基线边界",
+			);
+			const p3U3: UserMessage = { role: "user", content: "CHECKPOINT_TURN:CKPT_AFTER_P3:LOW_USAGE", timestamp: 22 };
+			const p3A3 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [p3U1, p3A1, p3U2, p3A2, p3U3] }), {
+					sessionId: activeSessionId,
+				})
+				.result();
+			projectedBySession.set(activeSessionId, [
+				{ sourceEntry: { id: "p3-u1", type: "message" }, messages: [p3U1] },
+				{ sourceEntry: { id: "p3-a1", type: "message" }, messages: [p3A1] },
+				{ sourceEntry: { id: "p3-u2", type: "message" }, messages: [p3U2] },
+				{ sourceEntry: { id: "p3-a2", type: "message" }, messages: [p3A2] },
+				{ sourceEntry: { id: "p3-u3", type: "message" }, messages: [p3U3] },
+				{ sourceEntry: { id: "p3-a3", type: "message" }, messages: [p3A3] },
+			]);
+			const p3Compact = await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("p3-a3"), p3Ctx2);
+			assert.ok(
+				p3Compact?.compaction?.summary.includes("CKPT_AFTER_P3"),
+				"P1-1(c): 路径 3 重建首轮建立基线后，第 2 轮触发 step_type=23 必须成功拦截压缩",
+			);
+
+			// --- 4. P1-2: willCutInForDeferredOutputs 发送 >9.2KB 工具文本遇 500 失败后保留切入前前缀，下轮重试完整补发 ---
+			activeSessionId = "pi-rev-p12";
+			coord.setActiveContext(makeCtxFor(activeSessionId, p11Model, tmpRoot));
+			const dfU1: UserMessage = { role: "user", content: "DEFERRED_FAIL_TOOL", timestamp: 30 };
+			const dfStep1 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [dfU1] }), { sessionId: activeSessionId })
+				.result();
+			assert.equal(dfStep1.stopReason, "toolUse");
+			const dfSid = dfStep1.responseId!;
+			const dfTc = dfStep1.content.find((b): b is ToolCall => b.type === "toolCall")!;
+			const bigText = `BIG_SECRET_PAYLOAD_999_${"X".repeat(12_000)}`;
+			const dfTr: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: dfTc.id,
+				toolName: dfTc.name,
+				content: [{ type: "text", text: bigText }],
+				isError: false,
+				timestamp: 31,
+			};
+			const dfCutInFailed = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [dfU1, dfStep1, dfTr] }), {
+					sessionId: activeSessionId,
+				})
+				.result();
+			assert.equal(dfCutInFailed.stopReason, "error", "P1-2: 切入后的首次 session/prompt 应按预期报错");
+			const dfLedger = getLedger(activeSessionId)!;
+			assert.ok(
+				dfLedger.failedTurnSyncedPrefix?.lastAssistantToolCallIds?.includes(dfTc.id),
+				"P1-2: 延迟输出切入失败后 failedTurnSyncedPrefix 必须保留含 lastAssistantToolCallIds 的切入前前缀",
+			);
+			const dfRetryUser: UserMessage = { role: "user", content: "RETRY_AFTER_DEFERRED_ERROR", timestamp: 32 };
+			const dfRetryRes = await coord
+				.streamSimple(
+					p11Model,
+					normalizeContext({ tools: hostTools, messages: [dfU1, dfStep1, dfTr, dfRetryUser] }),
+					{ sessionId: activeSessionId },
+				)
+				.result();
+			assert.equal(
+				dfRetryRes.stopReason,
+				"stop",
+				`P1-2 重试应成功，实际 stopReason=${dfRetryRes.stopReason} error=${dfRetryRes.errorMessage} sid=${dfRetryRes.responseId} origSid=${dfSid}`,
+			);
+			assert.equal(dfRetryRes.responseId, dfSid, "P1-2: 重试必须原地复用同一热会话");
+			assert.equal(
+				dfRetryRes.content.find((c) => c.type === "text")?.text,
+				"RETRY_RECEIVED:true",
+				"P1-2: 重试必须将此前切入失败的 >9.2KB 大文本工具结果完整补发给 AGY",
+			);
+
+			// --- 5. P1-4: 并发旁路辅助请求取消绝不中断同会话正在运行的主任务 ---
+			activeSessionId = "pi-rev-p14";
+			coord.setActiveContext(makeCtxFor(activeSessionId, p11Model, tmpRoot));
+			const mainU: UserMessage = { role: "user", content: "SLOW_MAIN_TASK", timestamp: 40 };
+			const mainPromise = coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [mainU] }), { sessionId: activeSessionId })
+				.result();
+			await new Promise((r) => setTimeout(r, 20));
+			const auxAbort = new AbortController();
+			const auxPromise = coord
+				.streamSimple(
+					p11Model,
+					normalizeContext({
+						systemPrompt: "You are a helpful summarization assistant.",
+						messages: [{ role: "user", content: "Summarize this conversation concisely.\nAUX_SLOW_TASK", timestamp: 41 }],
+					}),
+					{ sessionId: activeSessionId, signal: auxAbort.signal },
+				)
+				.result();
+			await new Promise((r) => setTimeout(r, 25));
+			auxAbort.abort();
+			const [mainRes, auxRes] = await Promise.all([mainPromise, auxPromise]);
+			assert.equal(auxRes.stopReason, "aborted", "P1-4: 辅助请求应因独立信号取消而返回 aborted");
+			assert.equal(mainRes.stopReason, "stop", "P1-4: 取消旁路辅助请求绝不得触发 cancelActiveTurnForPiSession 中断主任务");
+			assert.equal(mainRes.content.find((c) => c.type === "text")?.text, "MAIN_OK");
+
+			// --- 6. P1-5: 路径 1 超长提问分叉后 initialReplayPending=false 且保留父锚点边界与跨分叉防重水位 ---
+			activeSessionId = "pi-rev-p15";
+			coord.setActiveContext(makeCtxFor(activeSessionId, p11Model, tmpRoot));
+			const p15U1: UserMessage = { role: "user", content: "NORMAL_TURN:P15_T1", timestamp: 50 };
+			const p15A1 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [p15U1] }), { sessionId: activeSessionId })
+				.result();
+			const p15OrigSid = p15A1.responseId!;
+			getLedger(activeSessionId)!.lastSyncedToPiCheckpointStepIdx = 7;
+			await coord.persistTurnAnchor([p15U1, p15A1], activeSessionId);
+			// 追加一条属于父 UUID 且 stepIdx=9 的 compaction 条目，验证跨分叉 UUID 也能继承父会话 branch 防重水位
+			const p15Branch = branchEntriesBySession.get(activeSessionId) ?? [];
+			p15Branch.push({
+				type: "compaction",
+				id: "p15-parent-cmp",
+				parentId: null,
+				timestamp: new Date().toISOString(),
+				summary: "parent summary",
+				firstKeptEntryId: "x",
+				tokensBefore: 500_000,
+				details: { antigravityNativeCheckpoint: { token: "tok-p15-parent", agySessionId: p15OrigSid, stepIdx: 9 } },
+			} as unknown as SessionEntry);
+			branchEntriesBySession.set(activeSessionId, p15Branch);
+			await coord.invalidatePiSession(activeSessionId);
+			// 发送 >200KB 超长用户消息触发路径 1 精确锚点 + 超长提问分叉预注入
+			const oversizedUser: UserMessage = {
+				role: "user",
+				content: `${"L".repeat(200_000)}\nOVERSIZED_P15_TAIL`,
+				timestamp: 51,
+			};
+			const p15A2 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [p15U1, p15A1, oversizedUser] }), {
+					sessionId: activeSessionId,
+				})
+				.result();
+			assert.equal(p15A2.stopReason, "stop");
+			assert.notEqual(p15A2.responseId, p15OrigSid, "P1-5: 路径 1 超长提问应克隆分叉出新会话 UUID");
+			const p15ForkedLedger = getLedger(activeSessionId)!;
+			assert.equal(p15ForkedLedger.initialReplayPending, false, "P1-5: 路径 1 超长提问分叉后 initialReplayPending 必须为 false");
+			assert.ok(
+				p15ForkedLedger.verifiedStepBoundaries.some((b) => b.messageCount === 2),
+				"P1-5: 路径 1 超长提问分叉必须保留父锚点 verifiedStepBoundary",
+			);
+			assert.equal(
+				p15ForkedLedger.lastSyncedToPiCheckpointStepIdx,
+				9,
+				"P1-5: 跨分叉新 UUID 必须继承父会话在 branch compaction details 中的防重水位",
+			);
+
+			// --- 7. P1-14: 自定义 200k 模型收到 usage_update.size=1M 绝不抬高；浅拷贝目录模型二次降窗且 TTL 过期恢复 512k ---
+			activeSessionId = "pi-rev-p114-custom";
+			const custom200kModel: Model<Api> = { ...TEST_MODEL, id: "gemini-4-neon", contextWindow: 200_000 };
+			coord.setActiveContext(makeCtxFor(activeSessionId, custom200kModel, tmpRoot));
+			const cuRes = await coord
+				.streamSimple(custom200kModel, normalizeContext({ tools: hostTools, messages: [{ role: "user", content: "CUSTOM_USAGE_1M", timestamp: 60 }] }), {
+					sessionId: activeSessionId,
+				})
+				.result();
+			assert.equal(cuRes.stopReason, "stop");
+			assert.equal(
+				custom200kModel.contextWindow,
+				200_000,
+				"P1-14: 非目录自定义 200k 模型收到后端 usage_update.size=1M 后绝不得被抬高",
+			);
+
+			// 浅拷贝目录模型（初始缓存已降窗 256k）-> 二次降窗 128k -> 8 天 TTL 过期恢复 512k
+			const authFp = computeAgyAuthStateFingerprint(cfg);
+			const seedHydrogen = getSeedModels().find((m) => m.id === "gemini-4-hydrogen")!;
+			clearObservedModelLimits();
+			writeCachedCatalog(
+				{
+					version: 1,
+					updatedAt: Date.now(),
+					authFingerprint: authFp,
+					models: [seedHydrogen],
+					modelEfforts: { "gemini-4-hydrogen": ["high"] },
+					observedCheckpointCeilings: {
+						"gemini-4-hydrogen": { ceiling: 256_000, updatedAt: Date.now() },
+					},
+				},
+				process.env,
+			);
+			const cachedHydrogen = readCachedCatalog(process.env, { authFingerprint: authFp })!.models[0];
+			assert.equal(cachedHydrogen.contextWindow, 256_000);
+			const shallowHydrogen: Model<Api> = {
+				...TEST_MODEL,
+				...cachedHydrogen,
+				api: "antigravity-acp",
+				provider: "antigravity",
+			};
+			activeSessionId = "pi-rev-p114-shallow";
+			coord.setActiveContext(makeCtxFor(activeSessionId, shallowHydrogen, tmpRoot));
+			const shU1: UserMessage = { role: "user", content: "CHECKPOINT_TURN:CKPT_128K:CEIL_128K", timestamp: 61 };
+			const shA1 = await coord
+				.streamSimple(shallowHydrogen, normalizeContext({ tools: hostTools, messages: [shU1] }), {
+					sessionId: activeSessionId,
+				})
+				.result();
+			assert.equal(shA1.stopReason, "stop");
+			assert.equal(shallowHydrogen.contextWindow, 128_000, "P1-14: 浅拷贝目录模型收到 128k 水位应二次降窗至 128k");
+			// 模拟 8 天 TTL 过期后执行下一轮
+			clearObservedModelLimits();
+			recordObservedCheckpointCeiling(
+				"gemini-4-hydrogen",
+				128_000,
+				Date.now() - OBSERVED_CHECKPOINT_CEILING_TTL_MS - 60_000,
+				authFp,
+			);
+			const shU2: UserMessage = { role: "user", content: "NORMAL_TURN:AFTER_TTL", timestamp: 62 };
+			await coord
+				.streamSimple(shallowHydrogen, normalizeContext({ tools: hostTools, messages: [shU1, shA1, shU2] }), {
+					sessionId: activeSessionId,
+				})
+				.result();
+			assert.equal(
+				shallowHydrogen.contextWindow,
+				512_000,
+				"P1-14: 浅拷贝目录模型在二次降窗且 8 天 TTL 过期后必须无损恢复至 512k 基准窗口",
+			);
+
+			// --- 8. P2-4 & P2-5: persistTurnAnchor 先于 session_before_compact 探测到高水位当轮检查点仍放行；无库无摘要 prevCkpt 不压制可读 branchCkpt ---
+			activeSessionId = "pi-rev-p24";
+			const p24Ctx = makeCtxFor(activeSessionId, p11Model, tmpRoot);
+			coord.setActiveContext(p24Ctx);
+			const p24U1: UserMessage = { role: "user", content: "CHECKPOINT_TURN:CKPT_P24_HIGH:HIGH_USAGE", timestamp: 70 };
+			const p24A1 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [p24U1] }), { sessionId: activeSessionId })
+				.result();
+			await coord.persistTurnAnchor([p24U1, p24A1], activeSessionId);
+			const p24Ledger = getLedger(activeSessionId)!;
+			assert.equal(p24Ledger.usedTokens, 480_000, "前置校验：usedTokens=480k >= 512k*0.75");
+			assert.equal(p24Ledger.backendCheckpoint?.detectedInCurrentStep, true, "P2-4: 当轮探测必须标记 detectedInCurrentStep=true");
+			projectedBySession.set(activeSessionId, [
+				{ sourceEntry: { id: "p24-u1", type: "message" }, messages: [p24U1] },
+				{ sourceEntry: { id: "p24-a1", type: "message" }, messages: [p24A1] },
+			]);
+			const p24Compact = await coord.tryProvideBackendCompactionForAutoCompact(makeAutoCompactEvent("p24-a1"), p24Ctx);
+			assert.ok(
+				p24Compact?.compaction?.summary.includes("CKPT_P24_HIGH"),
+				"P2-4: persistTurnAnchor 先于 session_before_compact 推进水位且 usedTokens 偏高时，凭 detectedInCurrentStep 仍必须拦截成功",
+			);
+			coord.handleSessionCompactFailed(p24Ctx);
+			const p24U2: UserMessage = { role: "user", content: "NORMAL_TURN:NEXT_STEP_CLEAR_FLAG", timestamp: 71 };
+			await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [p24U1, p24A1, p24U2] }), {
+					sessionId: activeSessionId,
+				})
+				.result();
+			assert.equal(
+				p24Ledger.backendCheckpoint?.detectedInCurrentStep,
+				false,
+				"P2-4: 进入下一新步后必须重置 detectedInCurrentStep=false",
+			);
+
+			// P2-5: 内存 prevCkpt 缺 summary 且其 SQLite 库已删除，切 cwd 重建时绝不压制 branchEntries 中可读的 branchCkpt
+			activeSessionId = "pi-rev-p25";
+			coord.setActiveContext(makeCtxFor(activeSessionId, p11Model, tmpRoot));
+			const p25U1: UserMessage = { role: "user", content: "CHECKPOINT_TURN:BRANCH_FALLBACK_SUMMARY_P25:LOW_USAGE", timestamp: 80 };
+			const p25A1 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [p25U1] }), { sessionId: activeSessionId })
+				.result();
+			await coord.persistTurnAnchor([p25U1, p25A1], activeSessionId);
+			// 把内存 backendCheckpoint 篡改为指向不存在 SQLite 且 summary=undefined 的残缺对象（模拟 DB 被外部清理且未缓存 summary）
+			const p25Ledger = getLedger(activeSessionId)!;
+			p25Ledger.backendCheckpoint = {
+				agySessionId: "deleted-missing-db-uuid-p25",
+				stepIdx: 1,
+				messageCount: 1,
+				transcriptDigest: computeTranscriptDigest([p25U1]),
+				strictDigest: computeStrictCompactionDigest([p25U1]),
+				summary: undefined,
+				provenForAutoCompact: true,
+			};
+			const p25NewCwd = path.join(tmpRoot, "p25-new-cwd");
+			fs.mkdirSync(p25NewCwd, { recursive: true });
+			coord.setActiveContext(makeCtxFor(activeSessionId, p11Model, p25NewCwd));
+			const p25U2: UserMessage = { role: "user", content: "NORMAL_TURN:P25_REBUILD", timestamp: 81 };
+			let p25Payload: unknown;
+			const p25A2 = await coord
+				.streamSimple(p11Model, normalizeContext({ tools: hostTools, messages: [p25U1, p25A1, p25U2] }), {
+					sessionId: activeSessionId,
+					onPayload: (p) => {
+						p25Payload = p;
+					},
+				})
+				.result();
+			assert.equal(p25A2.stopReason, "stop");
+			assert.equal(
+				JSON.stringify(p25Payload).includes("BRANCH_FALLBACK_SUMMARY_P25"),
+				true,
+				"P2-5: 内存 prevCkpt 缺 summary 且本地库已删除时，必须回退采用 branchEntries 中可读的历史检查点摘要",
+			);
+		} finally {
+			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+			clearObservedModelLimits();
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });
 		}
