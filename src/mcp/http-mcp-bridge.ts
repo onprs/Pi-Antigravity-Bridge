@@ -32,6 +32,7 @@ export interface ParkedToolCall {
 
 export interface SessionMcpBinding {
 	agySessionId?: string;
+	eagerTools?: boolean;
 	tools: Tool[];
 	/** 收到合法的 MCP tools/call 且通过门控校验时触发，交由协调器写入 ToolCall 流 */
 	onParkedCall: (call: ParkedToolCall) => void;
@@ -822,6 +823,7 @@ export class LocalHttpMcpBridge {
 				const baseDesc = tool.description || tool.name;
 				return {
 					name: exposedName,
+					...(binding.eagerTools && { _meta: { "antigravity/alwaysLoad": true } }),
 					description:
 						exposedName !== tool.name ? `[Original tool: ${tool.name}] ${baseDesc}` : baseDesc,
 					inputSchema: sanitizeJsonSchemaForMcp(tool.parameters),

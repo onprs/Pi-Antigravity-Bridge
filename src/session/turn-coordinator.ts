@@ -4520,6 +4520,8 @@ export class TurnCoordinator {
 		) {
 			mcpToken = this.httpMcpBridge.registerSessionBinding({
 				tools: params.hostMcpTools,
+				// agy 1.5.26+ 默认懒加载 MCP 工具；纯净模式没有默认的 MCP 工具目录。
+				eagerTools: this.currentConfig.toolMode === "pi-tools",
 				onParkedCall: (call) => {
 					const fullLedger = ledgerDraft as ManagedSessionLedger;
 					if (
