@@ -6277,7 +6277,7 @@ export class TurnCoordinator {
 					this.currentConfig,
 					ledger.agySessionId,
 					ledger.lastConsumedStepIdx,
-					[20, 40],
+					[20, 40, 80],
 				);
 
 		const liveWindowUsed =

@@ -1164,11 +1164,16 @@ rl.on("line", async (line) => {
           const meta = Buffer.from([(9 << 3) | 2, ...encodeVarint(f9.length), ...f9]);
           const tcSub = Buffer.from([(7 << 3) | 2, 2, 0x08, 0x01]);
           const payload = Buffer.from([...encodeVarint((20 << 3) | 2), ...encodeVarint(tcSub.length), ...tcSub]);
-          const db = new DatabaseSync(dbPath);
-          db.prepare("INSERT OR REPLACE INTO steps VALUES (99, 15, 3, ?, ?)").run(payload, meta);
-          db.close();
+          let db;
+          try {
+            db = new DatabaseSync(dbPath);
+            db.exec("PRAGMA busy_timeout = 2000; PRAGMA synchronous = OFF;");
+            db.prepare("INSERT OR REPLACE INTO steps VALUES (99, 15, 3, ?, ?)").run(payload, meta);
+          } finally {
+            try { db?.close(); } catch {}
+          }
         } catch {}
-      }, 28);
+      }, 25);
       await fetch(sess.mcpHttp.url, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: authHeader },
