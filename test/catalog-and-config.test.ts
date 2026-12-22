@@ -1924,8 +1924,14 @@ rl.on("line", async (line) => {
 				for (const fn of hooks.get("session_start") ?? []) {
 					fn({}, fakeCtx);
 				}
-				// 等待后台在线探测与异步离线刷新均完成
-				await new Promise((r) => setTimeout(r, 250));
+				// 等待后台在线探测与异步离线刷新均完成（采用轮询等待避免慢速 CI / macOS 启动抖动）
+				const onlineDeadline = Date.now() + 3_000;
+				while (
+					!latestRegistered?.models?.some((m) => m.id === "B_ONLINE_ONLY") &&
+					Date.now() < onlineDeadline
+				) {
+					await new Promise((r) => setTimeout(r, 25));
+				}
 				assert.ok(
 					latestRegistered?.models?.some((m) => m.id === "B_ONLINE_ONLY"),
 					`P0-2: 切账号 session_start 的后台在线探测绝不得被异步 refreshModels({ allowNetwork: false }) 静默丢弃，实际模型=${JSON.stringify(latestRegistered?.models?.map((m) => m.id))}`,

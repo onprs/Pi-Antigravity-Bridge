@@ -2254,7 +2254,7 @@ describe("TurnCoordinator 双模式端到端协议闭环集成测试", () => {
 				resultText,
 				"后台任务已启动\n命令：bash -c 'tick'\n任务 ID：mock-session-1/task-9\n日志：" +
 					path.join(
-						tmpRoot,
+						fs.realpathSync(tmpRoot),
 						".gemini",
 						"antigravity-cli",
 						"brain",
