@@ -111,6 +111,8 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	let providerAuthEpoch = 0;
 	/** 在线模型探测代次：仅在发起真实网络探测时推进，绝不被离线 refreshModels({ allowNetwork: false }) 干扰（P0-2） */
 	let onlineProbeEpoch = 0;
+	/** 最近一次调用 pi.registerProvider 时对应的认证指纹，防止离线 refreshModels 提前推进指纹导致后续跳过注册 */
+	let lastRegisteredAuthFingerprint: string | undefined;
 
 	/** 统一检测认证指纹变化：切换账号后立即推进代次、清空旧账号 tier 并将模型目录重置为目标账号缓存或纯净官方种子 */
 	const reconcileProviderAuthState = (
@@ -208,9 +210,10 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 						reconcileProviderAuthState(
 							beforeLoginFp,
 							readCachedCatalog(process.env, { authFingerprint: beforeLoginFp }),
-						)
+						) ||
+						lastRegisteredAuthFingerprint !== currentAuthFingerprint
 					) {
-						pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+						registerCurrentProvider();
 					}
 					const myAuthEpoch = providerAuthEpoch;
 					const myOnlineEpoch = ++onlineProbeEpoch;
@@ -225,8 +228,8 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 						liveAuthFp,
 						readCachedCatalog(process.env, { authFingerprint: liveAuthFp }),
 					);
-					if (changedDuringLoginProbe) {
-						pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+					if (changedDuringLoginProbe || lastRegisteredAuthFingerprint !== currentAuthFingerprint) {
+						registerCurrentProvider();
 					}
 					if (snapshot.models.length > 0) {
 						if (
@@ -238,7 +241,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 							currentModels = snapshot.models;
 							currentModelsUpdatedAt = snapshot.updatedAt;
 							coordinator.setLatestTier(snapshot.tier, true);
-							pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+							registerCurrentProvider();
 						}
 						return {
 							access: SENTINEL_API_KEY,
@@ -292,8 +295,13 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		},
 	});
 
+	const registerCurrentProvider = (): void => {
+		lastRegisteredAuthFingerprint = currentAuthFingerprint;
+		pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+	};
+
 	// 1. 注册 Antigravity 自定义 Provider
-	pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+	registerCurrentProvider();
 
 	// 2. 注册模式 A 镜像工具定义与全局渲染器（支持历史回放与 HTML 导出渲染）
 	const mirrorTools = createAgyMirrorToolDefinitions(
@@ -324,9 +332,10 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			reconcileProviderAuthState(
 				beforeAuthFp,
 				readCachedCatalog(process.env, { authFingerprint: beforeAuthFp }),
-			)
+			) ||
+			lastRegisteredAuthFingerprint !== currentAuthFingerprint
 		) {
-			pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+			registerCurrentProvider();
 		}
 		if (options?.refreshAuth) {
 			providerAuthEpoch++;
@@ -344,8 +353,8 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			currentAuthFp,
 			readCachedCatalog(process.env, { authFingerprint: currentAuthFp }),
 		);
-		if (changedDuringProbe) {
-			pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+		if (changedDuringProbe || lastRegisteredAuthFingerprint !== currentAuthFingerprint) {
+			registerCurrentProvider();
 		}
 		if (
 			changedDuringProbe ||
@@ -359,7 +368,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		coordinator.setLatestTier(snapshot.tier, true);
 		currentModels = snapshot.models;
 		currentModelsUpdatedAt = snapshot.updatedAt;
-		pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+		registerCurrentProvider();
 		updateAntigravityStatusBar(ctx, coordinator.config, coordinator.getTelemetrySnapshot());
 		return currentModels.length;
 	};
@@ -401,8 +410,11 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		const diskCache = readCachedCatalog(process.env, {
 			authFingerprint: nextAuthFingerprint,
 		});
-		if (reconcileProviderAuthState(nextAuthFingerprint, diskCache)) {
-			pi.registerProvider(ANTIGRAVITY_PROVIDER_ID, buildProviderConfig(currentModels));
+		if (
+			reconcileProviderAuthState(nextAuthFingerprint, diskCache) ||
+			lastRegisteredAuthFingerprint !== currentAuthFingerprint
+		) {
+			registerCurrentProvider();
 		}
 		const isCacheStale =
 			!diskCache ||
