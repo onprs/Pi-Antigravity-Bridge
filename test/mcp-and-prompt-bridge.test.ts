@@ -461,6 +461,7 @@ describe("本地 Streamable HTTP MCP 服务端", () => {
 
 		const token = bridge.registerSessionBinding({
 			agySessionId: "sess-1",
+			eagerTools: true,
 			tools,
 			onParkedCall: (call) => parkedList.push(call),
 			onHoldTimeout: async () => {
@@ -504,9 +505,10 @@ describe("本地 Streamable HTTP MCP 服务端", () => {
 					headers: authHeaders,
 					body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
 				})
-			).json()) as { result: { tools: Array<{ name: string }> } };
+			).json()) as { result: { tools: Array<{ name: string; _meta?: unknown }> } };
 			assert.equal(listRes.result.tools.length, 1);
 			assert.equal(listRes.result.tools[0].name, "read");
+			assert.deepEqual(listRes.result.tools[0]._meta, { "antigravity/alwaysLoad": true });
 
 			const invalidCallRes = (await (
 				await fetch(`${baseUrl}/mcp`, {
@@ -1291,6 +1293,7 @@ describe("官方原生 Plugin 生态挂载、纯净模式上下文与零系统�
 			}).then((r) => r.json())) as { result: { tools: Array<{ name: string; description: string }> } };
 			const listedLong = listRes.result.tools.find((t) => t.name === exposedLongName);
 			assert.ok(listedLong);
+			assert.equal("_meta" in listedLong, false);
 			assert.ok(listedLong.description.includes(longToolName));
 
 			// 2) 先宣告一次 write 但发一个缺失必填项的非法调用，验证宣告被及时消费不残留
