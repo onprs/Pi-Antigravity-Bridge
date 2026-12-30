@@ -452,6 +452,8 @@ interface ManagedSessionLedger {
 	detachedCallIds: Set<string>;
 	/** 记录已确认为宿主 MCP 宣告的 ACP `toolCallId`，防止省略 `title` 的 `tool_call_update` 在 hybrid 下串扰 */
 	hostMcpAnnouncementIds: Set<string>;
+	/** 记录非宿主调用，防止省略服务器字段的权限请求误放行或后续更新被当作宿主公告吞掉 */
+	nonHostToolCallIds: Set<string>;
 	activePump?: ActiveTurnPump;
 	/** 当前会话在后端仍在途的 `session/prompt` RPC Promise（严禁在它结算前重叠发送下一条 `session/prompt`） */
 	inFlightPrompt?: Promise<void>;
@@ -471,43 +473,88 @@ function normalizeToolMatchToken(name: string): string {
 	return name.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-function extractCallMcpToolInfo(rawInput: unknown): { serverName?: string; toolName?: string } {
-	if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
-		return {};
+function firstNonEmptyString(...values: unknown[]): string | undefined {
+	for (const value of values) {
+		if (typeof value !== "string") continue;
+		const trimmed = value.trim();
+		if (trimmed) return trimmed;
 	}
-	const rec = rawInput as Record<string, unknown>;
-	const serverRaw =
-		typeof rec.server_name === "string"
-			? rec.server_name
-			: typeof rec.serverName === "string"
-				? rec.serverName
-				: undefined;
-	const toolRaw =
-		typeof rec.tool_name === "string"
-			? rec.tool_name
-			: typeof rec.toolName === "string"
-				? rec.toolName
-				: typeof rec.name === "string"
-					? rec.name
-					: undefined;
+	return undefined;
+}
+
+function resolveServerName(...values: unknown[]): string | undefined {
+	let hostServer: string | undefined;
+	for (const value of values) {
+		if (typeof value !== "string") continue;
+		const trimmed = value.trim();
+		if (!trimmed) continue;
+		if (trimmed !== MCP_SERVER_NAME) {
+			// 任一非空服务器别名指向外部服务器时优先返回，防止冲突别名绕过校验。
+			return trimmed;
+		}
+		hostServer = trimmed;
+	}
+	return hostServer;
+}
+
+interface CallMcpToolInfo {
+	serverName?: string;
+	explicitToolName?: string;
+	toolName?: string;
+}
+
+function toolInputRecord(value: unknown): Record<string, unknown> {
+	return value && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: {};
+}
+
+function extractCallMcpToolInfo(rawInput: unknown, args?: unknown): CallMcpToolInfo {
+	const raw = toolInputRecord(rawInput);
+	const fallback = toolInputRecord(args);
+	const explicitToolName = firstNonEmptyString(
+		raw.tool_name, raw.toolName, raw.ToolName,
+		fallback.tool_name, fallback.toolName, fallback.ToolName,
+	);
+	const genericName = firstNonEmptyString(raw.name, raw.Name, fallback.name, fallback.Name);
 	return {
-		serverName: serverRaw?.trim() || undefined,
-		toolName: toolRaw?.trim() || undefined,
+		serverName: resolveServerName(
+			raw.server_name, raw.serverName, raw.ServerName,
+			fallback.server_name, fallback.serverName, fallback.ServerName,
+		),
+		explicitToolName,
+		toolName: explicitToolName ?? genericName,
 	};
 }
 
-function hasNativeAgyCommandOrFileInput(rawInput: unknown): boolean {
-	if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
-		return false;
+function hostMcpInputToolName(
+	info: CallMcpToolInfo,
+	allowGenericNameForPrefix: boolean,
+): string | undefined {
+	// 只有未指定服务器时，才可用明确的宿主前缀代替服务器身份；
+	// 缺省外层 `name` 时仅接受显式 `tool_name`/`toolName`/`ToolName`，防止普通业务参数 `name`/`Name` 冒充。
+	if (info.serverName !== undefined) {
+		return info.serverName === MCP_SERVER_NAME ? info.toolName : undefined;
 	}
-	const rec = rawInput as Record<string, unknown>;
-	return (
-		"CommandLine" in rec ||
-		"TargetFile" in rec ||
-		"AbsolutePath" in rec ||
-		"CodeMarkdown" in rec ||
-		"TargetContent" in rec
-	);
+	const candidate = allowGenericNameForPrefix ? info.toolName : info.explicitToolName;
+	return candidate?.toLowerCase().startsWith("mcp_pi_tools_") ? candidate : undefined;
+}
+
+function hasNativeAgyCommandOrFileInput(rawInput: unknown, args?: unknown): boolean {
+	return [rawInput, args].some((input) => {
+		const rec = toolInputRecord(input);
+		return (
+			"CommandLine" in rec ||
+			"TargetFile" in rec ||
+			"AbsolutePath" in rec ||
+			"CodeMarkdown" in rec ||
+			"TargetContent" in rec
+		);
+	});
+}
+
+function isTerminalToolStatus(status: string | undefined): boolean {
+	return status === "completed" || status === "failed" || status === "cancelled" || status === "canceled";
 }
 
 function pickAutoApprovePermissionOption(
@@ -2169,6 +2216,16 @@ export class TurnCoordinator {
 		this.abortLedgerTurnNonBlocking(ledger);
 	}
 
+	/** 轮次收口后，仅后台任务仍需按原身份接收迟到更新。 */
+	private clearTurnToolCallIds(ledger: ManagedSessionLedger): void {
+		ledger.hostMcpAnnouncementIds.clear();
+		for (const id of ledger.nonHostToolCallIds) {
+			if (!this.backgroundTasks.has(ledger.agySessionId, id)) {
+				ledger.nonHostToolCallIds.delete(id);
+			}
+		}
+	}
+
 	private abortLedgerTurnNonBlocking(ledger: ManagedSessionLedger): void {
 		ledger.pendingNativeCompactionSync = undefined;
 		if (!ledger.initialReplayPending && ledger.inTurnSyncedPrefix) {
@@ -2187,6 +2244,7 @@ export class TurnCoordinator {
 		this.httpMcpBridge.markSessionTurnCancelled(ledger.agySessionId);
 		this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "Aborted");
 		this.clearBackgroundTasksForSession(ledger.agySessionId);
+		this.clearTurnToolCallIds(ledger);
 		for (const [, parked] of ledger.parkedCalls) {
 			parked.settle({
 				isError: true,
@@ -2260,8 +2318,7 @@ export class TurnCoordinator {
 			this.httpMcpBridge.unregisterSessionBinding(ledger.mcpToken);
 		}
 		this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "Session reset");
-		this.mirrorBroker.retireSession(ledger.agySessionId);
-		this.clearBackgroundTasksForSession(ledger.agySessionId);
+		this.retireToolSession(ledger);
 		await this.processManager.evict(ledger.conn);
 	}
 
@@ -2455,6 +2512,7 @@ export class TurnCoordinator {
 		) {
 			// 在推入队列的同时立即结算仍未显式上报 completed 的挂起镜像工具，消除队列尚未被下一轮消费时的死锁窗口
 			this.mirrorBroker.completePendingCallsImplicitly(sessionId);
+			// 正文或思考可能与权限请求交错，镜像隐式结算不代表调用身份已失效。
 			const pump = ledger.activePump;
 			if (!pump || pump.finished) {
 				// 轮次之外到达的正文（如后台任务完成后的汇报）没有活跃 pump 承接，改为通知用户
@@ -2469,20 +2527,37 @@ export class TurnCoordinator {
 
 		// 处理工具调用事件路由：优先依据真实 `update.name` 精准区分宿主 MCP 工具前置宣告与 AGY 原生工具调用
 		if (update.sessionUpdate === "tool_call") {
+			const hasActiveTurn = Boolean(ledger.activePump && !ledger.activePump.finished);
+			const isTerminal = isTerminalToolStatus(update.status);
 			const isHostMcpAnnouncement = this.isHostMcpToolEvent(
 				ledger,
 				update.title,
 				update.name,
 				update.rawInput,
+				update.args,
 			);
+			if (update.toolCallId) {
+				if (isTerminal) {
+					ledger.hostMcpAnnouncementIds.delete(update.toolCallId);
+					ledger.nonHostToolCallIds.delete(update.toolCallId);
+				} else if (hasActiveTurn) {
+					if (isHostMcpAnnouncement) {
+						ledger.nonHostToolCallIds.delete(update.toolCallId);
+						ledger.hostMcpAnnouncementIds.add(update.toolCallId);
+					} else {
+						ledger.hostMcpAnnouncementIds.delete(update.toolCallId);
+						ledger.nonHostToolCallIds.add(update.toolCallId);
+					}
+				}
+			}
 			if (isHostMcpAnnouncement) {
-				ledger.hostMcpAnnouncementIds.add(update.toolCallId);
 				const announcedName =
 					this.extractHostMcpAnnouncementName(
 						ledger,
 						update.title,
 						update.name,
 						update.rawInput,
+						update.args,
 					) ||
 					update.name ||
 					update.title ||
@@ -2506,11 +2581,23 @@ export class TurnCoordinator {
 		}
 
 		if (update.sessionUpdate === "tool_call_update") {
+			const isKnownNonHost = Boolean(
+				update.toolCallId && ledger.nonHostToolCallIds.has(update.toolCallId),
+			);
 			const isHostMcp =
-				ledger.hostMcpAnnouncementIds.has(update.toolCallId) ||
-				this.isHostMcpToolEvent(ledger, update.title, update.name, update.rawInput);
+				!isKnownNonHost &&
+				(ledger.hostMcpAnnouncementIds.has(update.toolCallId) ||
+					this.isHostMcpToolEvent(ledger, update.title, update.name, update.rawInput, update.args));
+			const isBackground = this.backgroundTasks.has(sessionId, update.toolCallId);
+			if (isTerminalToolStatus(update.status)) {
+				ledger.hostMcpAnnouncementIds.delete(update.toolCallId);
+				// 后台跟踪器只在 completed / failed 时收口，取消更新后仍需接收迟到终态。
+				if (!isBackground || update.status === "completed" || update.status === "failed") {
+					ledger.nonHostToolCallIds.delete(update.toolCallId);
+				}
+			}
 			if (!isHostMcp && ledger.toolMode !== "pi-tools") {
-				if (this.backgroundTasks.has(sessionId, update.toolCallId)) {
+				if (isBackground) {
 					// 已转入后台的命令由跟踪器接手，迟到的终态更新不再静默丢弃
 					const finished = this.backgroundTasks.applyToolCallUpdate(sessionId, update);
 					this.refreshBackgroundTaskUi();
@@ -2521,6 +2608,7 @@ export class TurnCoordinator {
 					this.mirrorBroker.registerOrUpdateCall(sessionId, update, { isUpdateOnly: true });
 					const terminated = this.backgroundTasks.markKilledByTaskId(sessionId, update);
 					if (terminated) {
+						ledger.nonHostToolCallIds.delete(terminated.toolCallId);
 						this.refreshBackgroundTaskUi();
 						this.notifyBackgroundTaskFinished(terminated);
 					}
@@ -2600,6 +2688,14 @@ export class TurnCoordinator {
 		if (pending?.timer) clearTimeout(pending.timer);
 		this.detachedAgentMessages.delete(agySessionId);
 		this.refreshBackgroundTaskUi();
+	}
+
+	/** 旧 AGY 会话退役，后台任务与调用身份均不得迁移到新会话。 */
+	private retireToolSession(ledger: ManagedSessionLedger): void {
+		this.mirrorBroker.retireSession(ledger.agySessionId);
+		ledger.hostMcpAnnouncementIds.clear();
+		ledger.nonHostToolCallIds.clear();
+		this.clearBackgroundTasksForSession(ledger.agySessionId);
 	}
 
 	/** 刷新后台任务挂件与状态栏；存在运行中任务时启动定时刷新以更新耗时与最新输出 */
@@ -2695,16 +2791,15 @@ export class TurnCoordinator {
 		rawTitle: string | undefined,
 		rawName?: string,
 		rawInput?: unknown,
+		args?: unknown,
 	): string | undefined {
 		const lowerName = rawName?.trim().toLowerCase() ?? "";
-		if (lowerName === "call_mcp_tool" || !rawName) {
-			const info = extractCallMcpToolInfo(rawInput);
-			if (info.serverName === MCP_SERVER_NAME && info.toolName) {
-				return info.toolName;
-			}
-			if (info.toolName && info.toolName.toLowerCase().startsWith("mcp_pi_tools_")) {
-				return info.toolName;
-			}
+		if (lowerName === "call_mcp_tool" || !lowerName) {
+			const toolName = hostMcpInputToolName(
+				extractCallMcpToolInfo(rawInput, args),
+				lowerName === "call_mcp_tool",
+			);
+			if (toolName) return toolName;
 		}
 		if (rawName && rawName.trim().length > 0) {
 			return rawName.trim();
@@ -2720,43 +2815,32 @@ export class TurnCoordinator {
 		rawTitle: string | undefined,
 		rawName?: string,
 		rawInput?: unknown,
+		args?: unknown,
 	): boolean {
 		if (ledger.hostMcpTools.length === 0) {
 			return false;
 		}
-		if (rawName && rawName.trim().length > 0) {
-			const lowerName = rawName.trim().toLowerCase();
-			if (lowerName === "call_mcp_tool") {
-				const info = extractCallMcpToolInfo(rawInput);
-				if (info.serverName !== undefined) {
-					return (
-						info.serverName === MCP_SERVER_NAME &&
-						Boolean(info.toolName && this.matchesExposedHostMcpTool(ledger, info.toolName))
-					);
-				}
-				if (info.toolName && info.toolName.toLowerCase().startsWith("mcp_pi_tools_")) {
-					return this.matchesExposedHostMcpTool(ledger, info.toolName);
-				}
-				return false;
-			}
-			if (lowerName.startsWith("mcp_pi_tools_")) {
-				return this.matchesExposedHostMcpTool(ledger, rawName);
-			}
-			if (this.matchesExposedHostMcpTool(ledger, rawName)) {
-				return true;
-			}
-			// 若服务端已提供明确的非宿主原生工具名（如 read_file / list_resources），不再按 title 子串模糊匹配，防止误吞或门控泄漏
+		const lowerName = rawName?.trim().toLowerCase();
+		// 只有明确带宿主前缀的直接调用才忽略业务参数；裸名可能与原生或外部工具重名。
+		if (lowerName?.startsWith("mcp_pi_tools_")) {
+			return this.matchesExposedHostMcpTool(ledger, lowerName);
+		}
+		if (lowerName !== "call_mcp_tool" && hasNativeAgyCommandOrFileInput(rawInput, args)) {
 			return false;
 		}
-		if (hasNativeAgyCommandOrFileInput(rawInput)) {
+		const info = extractCallMcpToolInfo(rawInput, args);
+		if (info.serverName !== undefined && info.serverName !== MCP_SERVER_NAME) {
 			return false;
 		}
-		const info = extractCallMcpToolInfo(rawInput);
-		if (info.serverName !== undefined) {
-			return (
-				info.serverName === MCP_SERVER_NAME &&
-				Boolean(info.toolName && this.matchesExposedHostMcpTool(ledger, info.toolName))
-			);
+		if (lowerName && lowerName !== "call_mcp_tool") {
+			return this.matchesExposedHostMcpTool(ledger, lowerName);
+		}
+		const toolName = hostMcpInputToolName(info, lowerName === "call_mcp_tool");
+		if (toolName) {
+			return this.matchesExposedHostMcpTool(ledger, toolName);
+		}
+		if (lowerName === "call_mcp_tool" || info.serverName !== undefined) {
+			return false;
 		}
 		const trimmedTitle = rawTitle?.trim();
 		if (!trimmedTitle) {
@@ -2785,6 +2869,18 @@ export class TurnCoordinator {
 		if (!tc) {
 			return false;
 		}
+		if (tc.toolCallId && ledger.nonHostToolCallIds.has(tc.toolCallId)) {
+			return false;
+		}
+
+		const lowerName = tc.name?.trim().toLowerCase();
+		if (lowerName && lowerName !== "call_mcp_tool") {
+			// 直接带宿主前缀的工具调用不受自身业务参数字段影响。
+			return (
+				lowerName.startsWith("mcp_pi_tools_") && this.matchesExposedHostMcpTool(ledger, lowerName)
+			);
+		}
+
 		if (hasNativeAgyCommandOrFileInput(tc.rawInput)) {
 			return false;
 		}
@@ -2793,35 +2889,15 @@ export class TurnCoordinator {
 			return false;
 		}
 
-		if (tc.name && tc.name.trim().length > 0) {
-			const lowerName = tc.name.trim().toLowerCase();
-			if (lowerName === "call_mcp_tool") {
-				if (info.serverName !== undefined) {
-					return (
-						info.serverName === MCP_SERVER_NAME &&
-						Boolean(info.toolName && this.matchesExposedHostMcpTool(ledger, info.toolName))
-					);
-				}
-				if (info.toolName && info.toolName.toLowerCase().startsWith("mcp_pi_tools_")) {
-					return this.matchesExposedHostMcpTool(ledger, info.toolName);
-				}
-				return false;
-			}
-			if (lowerName.startsWith("mcp_pi_tools_")) {
-				return this.matchesExposedHostMcpTool(ledger, tc.name);
-			}
-			return false;
+		const toolName = hostMcpInputToolName(info, lowerName === "call_mcp_tool");
+		if (toolName) {
+			return this.matchesExposedHostMcpTool(ledger, toolName);
 		}
-
-		if (tc.toolCallId && ledger.hostMcpAnnouncementIds.has(tc.toolCallId)) {
+		if (!lowerName && tc.toolCallId && ledger.hostMcpAnnouncementIds.has(tc.toolCallId)) {
 			return true;
 		}
-
-		if (info.serverName !== undefined) {
-			return (
-				info.serverName === MCP_SERVER_NAME &&
-				Boolean(info.toolName && this.matchesExposedHostMcpTool(ledger, info.toolName))
-			);
+		if (lowerName === "call_mcp_tool" || info.serverName !== undefined) {
+			return false;
 		}
 
 		const trimmedTitle = tc.title?.trim();
@@ -3392,7 +3468,7 @@ export class TurnCoordinator {
 			ledger.useHttpMcp = useHttpMcp;
 			if (resumed.sessionId !== targetSessionId) {
 				this.ledgersByAgyId.delete(targetSessionId);
-				this.mirrorBroker.retireSession(targetSessionId);
+				this.retireToolSession(ledger);
 				ledger.agySessionId = resumed.sessionId;
 				this.ledgersByAgyId.set(resumed.sessionId, ledger);
 				if (ledger.backendCheckpoint) {
@@ -3642,7 +3718,7 @@ export class TurnCoordinator {
 			);
 			ledger.conn.trackSession(resumed.sessionId);
 			this.ledgersByAgyId.delete(previousSessionId);
-			this.mirrorBroker.retireSession(previousSessionId);
+			this.retireToolSession(ledger);
 			ledger.agySessionId = resumed.sessionId;
 			this.ledgersByAgyId.set(resumed.sessionId, ledger);
 			if (this.activeContext && ledger.uiContext === this.activeContext) {
@@ -4577,6 +4653,7 @@ export class TurnCoordinator {
 					}
 					if (fullLedger.agySessionId) {
 						this.httpMcpBridge.markSessionTurnCancelled(fullLedger.agySessionId);
+						this.clearTurnToolCallIds(fullLedger);
 						fullLedger.conn.notify("session/cancel", { sessionId: fullLedger.agySessionId });
 					}
 				},
@@ -5231,6 +5308,7 @@ export class TurnCoordinator {
 				parkedCalls: ledgerDraft.parkedCalls!,
 				detachedCallIds: ledgerDraft.detachedCallIds!,
 				hostMcpAnnouncementIds: new Set<string>(),
+				nonHostToolCallIds: new Set<string>(),
 				authFingerprint: conn.authFingerprint,
 			});
 
@@ -5373,6 +5451,7 @@ export class TurnCoordinator {
 		pump: ActiveTurnPump,
 		outboundPayload: { sessionId: string; prompt: AcpPromptBlock[] },
 	): void {
+		this.clearTurnToolCallIds(ledger);
 		this.httpMcpBridge.clearSessionCancelled(ledger.agySessionId);
 		pump.finished = false;
 
@@ -5383,6 +5462,7 @@ export class TurnCoordinator {
 				pump.finished = true;
 				if (ledger.activePump === pump) {
 					this.mirrorBroker.completePendingCallsImplicitly(ledger.agySessionId);
+					this.clearTurnToolCallIds(ledger);
 				}
 				pump.queue.push({ kind: "prompt_done", response });
 			})
@@ -5390,6 +5470,7 @@ export class TurnCoordinator {
 				pump.finished = true;
 				if (ledger.activePump === pump) {
 					this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "ACP prompt error");
+					this.clearTurnToolCallIds(ledger);
 				}
 				pump.queue.push({ kind: "prompt_error", error });
 			})
@@ -7010,8 +7091,7 @@ export class TurnCoordinator {
 			this.httpMcpBridge.unregisterSessionBinding(ledger.mcpToken);
 		}
 		this.mirrorBroker.abortSessionCalls(ledger.agySessionId, "Session closed");
-		this.mirrorBroker.retireSession(ledger.agySessionId);
-		this.clearBackgroundTasksForSession(ledger.agySessionId);
+		this.retireToolSession(ledger);
 		await ledger.conn.closeSessionSafe(ledger.agySessionId);
 
 		const currentAuthFingerprint = computeAgyAuthStateFingerprint(this.currentConfig);

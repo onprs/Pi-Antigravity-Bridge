@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { runToolCall } from "@earendil-works/pi-agent-core";
 import {
 	normalizeContext,
@@ -27,6 +27,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { computeAgyAuthStateFingerprint } from "../src/acp/auth-state.ts";
 import { AcpProcessManager } from "../src/acp/process-manager.ts";
+import type { AcpRequestPermissionParams, AcpSessionUpdatePayload } from "../src/acp/protocol.ts";
 import {
 	clearObservedModelLimits,
 	getObservedCheckpointCeiling,
@@ -8368,6 +8369,29 @@ rl.on("line", async (line) => {
       return res?.result?.content?.[0]?.text || "done";
     };
 
+    if (text.startsWith("TOOL_EVENTS:")) {
+      for (const event of JSON.parse(text.slice("TOOL_EVENTS:".length))) {
+        if (event.sessionUpdate) {
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: event } });
+        } else {
+          const perm = await requestClient("session/request_permission", {
+            sessionId, toolCall: event.toolCall,
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" }
+            ]
+          });
+          if (perm?.outcome?.optionId !== "allow") {
+            send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Permission not granted: " + event.toolCall.toolCallId } });
+            return;
+          }
+        }
+      }
+      // 不发送正文，确保用例能单独验证 prompt 结算时的清理。
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
     if (text === "PERM_DIRECT_PI_TOOLS") {
       const out = await callHostMcp(
         "tc-direct-1",
@@ -8405,6 +8429,24 @@ rl.on("line", async (line) => {
       );
       if (out !== undefined) {
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "LAZY:" + out } } } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }
+      return;
+    }
+
+    if (text.startsWith("PERM_LAZY_PASCAL:")) {
+      const { name, rawInput, mcpName } = JSON.parse(text.slice("PERM_LAZY_PASCAL:".length));
+      const call = { toolCallId: "tc-pascal", title: "MCP Tool " + mcpName, kind: "execute", name, rawInput };
+      const out = await callHostMcp(
+        call.toolCallId,
+        { sessionUpdate: "tool_call", ...call },
+        // 使用独立 ID，确保权限判断不能依赖已登记的公告 ID。
+        { ...call, toolCallId: "perm-pascal" },
+        mcpName,
+        rawInput.Arguments ?? rawInput
+      );
+      if (out !== undefined) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: mcpName + ":" + out } } } });
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       }
       return;
@@ -8592,31 +8634,20 @@ rl.on("line", async (line) => {
       return;
     }
 
-    if (text === "PERM_EXTERNAL_MCP") {
+    if (text.startsWith("PERM_EXTERNAL_MCP:")) {
+      const { name, permission, ...input } = JSON.parse(text.slice("PERM_EXTERNAL_MCP:".length));
+      const toolCall = { kind: "execute", ...input };
       send({
         jsonrpc: "2.0",
         method: "session/update",
         params: {
           sessionId,
-          update: {
-            sessionUpdate: "tool_call",
-            toolCallId: "tc-ext-mcp-1",
-            name: "call_mcp_tool",
-            title: "MCP Tool get_issue",
-            kind: "execute",
-            status: "pending",
-            rawInput: { server_name: "github", tool_name: "get_issue", arguments: { id: 2 } }
-          }
+          update: { sessionUpdate: "tool_call", name, status: "pending", ...toolCall }
         }
       });
       const perm = await requestClient("session/request_permission", {
         sessionId,
-        toolCall: {
-          toolCallId: "tc-ext-mcp-1",
-          title: "MCP Tool get_issue",
-          kind: "execute",
-          rawInput: { server_name: "github", tool_name: "get_issue", arguments: { id: 2 } }
-        },
+        toolCall: { ...toolCall, ...permission },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
           { optionId: "deny", name: "Deny", kind: "reject_once" }
@@ -8629,7 +8660,7 @@ rl.on("line", async (line) => {
           sessionId,
           update: {
             sessionUpdate: "tool_call_update",
-            toolCallId: "tc-ext-mcp-1",
+            toolCallId: toolCall.toolCallId,
             status: perm?.outcome?.optionId === "allow" ? "completed" : "failed",
             content: [{ type: "content", content: { type: "text", text: "ext=" + (perm?.outcome?.optionId || "cancelled") } }]
           }
@@ -8668,6 +8699,348 @@ rl.on("line", async (line) => {
 }
 
 describe("宿主 pi_tools MCP 自动放行、启动参数透传与 auto 执行模式", () => {
+	function setupToolEvents(t: TestContext, toolMode: BridgeConfig["toolMode"] = "hybrid") {
+		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-tool-events-"));
+		const broker = new AgyTurnMirrorBroker();
+		const coord = new TurnCoordinator(createStubPiApi(), new AcpProcessManager(), broker, {
+			...DEFAULT_BRIDGE_CONFIG,
+			toolMode,
+			agyBin: writePermissionAndModeMockAgy(tmpRoot),
+			geminiDir: path.join(tmpRoot, ".gemini"),
+		});
+		t.after(async () => {
+			await coord.dispose();
+			fs.rmSync(tmpRoot, { recursive: true, force: true });
+		});
+		const sessionId = "pi-sess-tool-events";
+		const prompts: string[] = [];
+		const ctx = {
+			cwd: tmpRoot,
+			hasUI: true,
+			isProjectTrusted: () => false,
+			sessionManager: { getSessionId: () => sessionId },
+			ui: {
+				async select(title: string, options: string[]) {
+					prompts.push(title);
+					return options[0];
+				},
+				setStatus() {},
+			},
+		} as unknown as ExtensionContext;
+		coord.setActiveContext(ctx);
+		const tools = ["todo", "run_command"].map((name) => ({
+			name,
+			description: name,
+			parameters: { type: "object", properties: {} },
+		}));
+		type ToolEvent = AcpSessionUpdatePayload | { toolCall: NonNullable<AcpRequestPermissionParams["toolCall"]> };
+		const messages: (UserMessage | AssistantMessage)[] = [];
+		const run = async (events: readonly ToolEvent[] | string) => {
+			const content = typeof events === "string" ? events : `TOOL_EVENTS:${JSON.stringify(events)}`;
+			messages.push({ role: "user", content, timestamp: messages.length + 1 });
+			const step = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ tools, messages }), { sessionId })
+				.result();
+			messages.push(step);
+			return step;
+		};
+		return { coord, broker, ctx, sessionId, prompts, run };
+	}
+
+	for (const sessionUpdate of ["agent_thought_chunk", "agent_message_chunk"] as const) {
+		it(`${sessionUpdate} 不得抹去交错调用的外部与宿主权限身份`, async (t) => {
+			const { prompts, run } = setupToolEvents(t, "pi-tools");
+			const rawInput = { ToolName: "mcp_pi_tools_todo" };
+			const step = await run([
+				{ sessionUpdate: "tool_call", toolCallId: "external", rawInput: { ServerName: "github", ...rawInput } },
+				{ sessionUpdate: "tool_call", toolCallId: "host", name: "mcp_pi_tools_todo" },
+				{ sessionUpdate, content: { type: "text", text: "next" } },
+				{ toolCall: { toolCallId: "external", title: "External tool", rawInput } },
+				{ toolCall: { toolCallId: "host", title: "Host tool" } },
+			]);
+			assert.equal(step.stopReason, "stop");
+			assert.deepEqual(prompts, ["授权确认：External tool"]);
+		});
+	}
+
+	for (const [name, input, mirrorName] of [
+		["run_command", { rawInput: { CommandLine: "git status" } }, "agy_bash"],
+		["todo", { rawInput: { ServerName: "github" } }, "agy_tool"],
+		["run_command", { args: { CommandLine: "git status" } }, "agy_bash"],
+		["todo", { args: { ServerName: "github" } }, "agy_tool"],
+		["todo", { rawInput: { server_name: "pi_tools" }, args: { ServerName: "github" } }, "agy_tool"],
+	] as const) {
+		it(`宿主暴露同名 ${name} 时，${Object.keys(input).join(" + ")} 原生或外部调用仍须确认并走镜像`, async (t) => {
+			const { coord, broker, ctx, prompts, run } = setupToolEvents(t);
+			const record = t.mock.method(coord["httpMcpBridge"], "recordAcpToolAnnouncement");
+			const toolCallId = "collision";
+			const step = await run([
+				{ sessionUpdate: "tool_call", toolCallId, name, ...input },
+				{ toolCall: { toolCallId, title: "Confirm tool" } },
+				{ sessionUpdate: "tool_call_update", toolCallId, status: "completed", rawOutput: "mirror result" },
+			]);
+			assert.equal(record.mock.callCount(), 0);
+			assert.deepEqual(prompts, ["授权确认：Confirm tool"]);
+			assert.equal(step.stopReason, "toolUse");
+			assert.equal(step.content.find((c) => c.type === "toolCall")?.name, mirrorName);
+			const result = await broker.executeMirrorCall(toolCallId, undefined, undefined, ctx);
+			assert.deepEqual(result.content, [{ type: "text", text: "mirror result" }]);
+		});
+	}
+
+	it("宿主公告从 args 回退工具名，独立更新也按两侧输入路由", async (t) => {
+		const { coord, broker, prompts, run } = setupToolEvents(t);
+		const record = t.mock.method(coord["httpMcpBridge"], "recordAcpToolAnnouncement");
+		const register = t.mock.method(broker, "registerOrUpdateCall");
+		const step = await run([
+			{
+				sessionUpdate: "tool_call", toolCallId: "explicit", name: "call_mcp_tool",
+				rawInput: { ToolName: " " }, args: { serverName: "pi_tools", tool_name: "todo" },
+			},
+			{
+				sessionUpdate: "tool_call", toolCallId: "generic", name: "call_mcp_tool",
+				rawInput: { ServerName: "pi_tools" }, args: { Name: "run_command" },
+			},
+			{
+				sessionUpdate: "tool_call", toolCallId: "preferred", name: "call_mcp_tool",
+				rawInput: { toolName: "todo" }, args: { server_name: "pi_tools", ToolName: "run_command" },
+			},
+			{ toolCall: { toolCallId: "explicit", title: "Host tool" } },
+			{ sessionUpdate: "tool_call_update", toolCallId: "host", args: { ToolName: "mcp_pi_tools_todo" } },
+			{ sessionUpdate: "tool_call_update", toolCallId: "native", name: "todo", args: { TargetFile: "/tmp/test" } },
+			{
+				sessionUpdate: "tool_call_update", toolCallId: "external", name: "todo",
+				rawInput: { ServerName: "github" }, args: { serverName: "pi_tools" },
+			},
+		]);
+		assert.equal(step.stopReason, "stop");
+		assert.deepEqual(prompts, []);
+		assert.deepEqual(record.mock.calls.map((c) => c.arguments[1]), ["todo", "run_command", "todo"]);
+		assert.deepEqual(register.mock.calls.map((c) => c.arguments[1].toolCallId), ["native", "external"]);
+	});
+
+	for (const status of ["completed", "failed"] as const) {
+		it(`外部 MCP 的增量和 ${status} 更新省略 ServerName 时仍保留真实镜像输出`, async (t) => {
+			const { broker, ctx, run } = setupToolEvents(t);
+			const register = t.mock.method(broker, "registerOrUpdateCall");
+			const toolCallId = "github-todo";
+			const rawInput = { ToolName: "mcp_pi_tools_todo" };
+			const step = await run([
+				{ sessionUpdate: "tool_call", toolCallId, rawInput: { ServerName: "github", ...rawInput } },
+				{ sessionUpdate: "tool_call_update", toolCallId, rawInput, status: "in_progress" },
+				{ sessionUpdate: "tool_call_update", toolCallId, rawInput, status, rawOutput: `github ${status}` },
+			]);
+			assert.equal(step.stopReason, "toolUse");
+			const updates = register.mock.calls.filter((c) => c.arguments[2]?.isUpdateOnly);
+			assert.deepEqual(updates.map((c) => c.arguments[1].status), ["in_progress", status]);
+			const result = broker.executeMirrorCall(toolCallId, undefined, undefined, ctx);
+			if (status === "failed") {
+				await assert.rejects(result, /github failed/);
+			} else {
+				assert.deepEqual((await result).content, [{ type: "text", text: "github completed" }]);
+			}
+		});
+	}
+
+	it("宿主与外部调用在显式终态及轮次结束后均可安全复用 ID", async (t) => {
+		const { coord, sessionId, prompts, run } = setupToolEvents(t, "pi-tools");
+		const calls = [
+			{ sessionUpdate: "tool_call", toolCallId: "host", name: "mcp_pi_tools_todo" },
+			{ sessionUpdate: "tool_call", toolCallId: "external", name: "mcp_github_todo" },
+		] as const;
+		const reuse = [
+			{ toolCall: { toolCallId: "host", title: "Unknown tool" } },
+			{ toolCall: { toolCallId: "external", name: "mcp_pi_tools_todo" } },
+		];
+		for (const status of ["completed", "failed", "cancelled", "canceled"]) {
+			const step = await run([
+				...calls,
+				...calls.map(({ toolCallId }) => ({ sessionUpdate: "tool_call_update" as const, toolCallId, status })),
+				...reuse,
+			]);
+			assert.equal(step.stopReason, "stop");
+			assert.deepEqual(prompts.splice(0), ["授权确认：Unknown tool"], status);
+		}
+		const first = await run(calls);
+		assert.equal(first.stopReason, "stop");
+		const ledger = coord["ledgers"].get(sessionId);
+		assert.ok(ledger);
+		const second = await run(reuse);
+		assert.equal(second.stopReason, "stop");
+		assert.equal(coord["ledgers"].get(sessionId), ledger, "必须复用同一热会话");
+		assert.deepEqual(prompts, ["授权确认：Unknown tool"]);
+	});
+
+	it("初始 tool_call 已是终态时仍记录宿主公告，但同轮复用 ID 不继承任一身份", async (t) => {
+		const { coord, prompts, run } = setupToolEvents(t, "pi-tools");
+		const record = t.mock.method(coord["httpMcpBridge"], "recordAcpToolAnnouncement");
+		for (const status of ["completed", "failed", "cancelled", "canceled"]) {
+			const step = await run([
+				{ sessionUpdate: "tool_call", toolCallId: "host", name: "mcp_pi_tools_todo", status },
+				{ sessionUpdate: "tool_call", toolCallId: "external", name: "mcp_github_todo", status },
+				{ toolCall: { toolCallId: "host", title: "Unknown tool" } },
+				{ toolCall: { toolCallId: "external", rawInput: { ToolName: "mcp_pi_tools_todo" } } },
+			]);
+			assert.equal(step.stopReason, "stop");
+			assert.deepEqual(prompts.splice(0), ["授权确认：Unknown tool"], status);
+		}
+		assert.equal(record.mock.callCount(), 4);
+	});
+
+	it("prompt_done 仅保留后台命令身份，直到收到省略 ServerName 的迟到完成更新", async (t) => {
+		const { coord, sessionId, run } = setupToolEvents(t);
+		const step = await run([
+			{
+				sessionUpdate: "tool_call", toolCallId: "bg", name: "run_command",
+				rawInput: { CommandLine: "watch", IsDaemon: true },
+			},
+			{ sessionUpdate: "tool_call", toolCallId: "implicit", name: "read_file" },
+			{ sessionUpdate: "tool_call", toolCallId: "host", name: "mcp_pi_tools_todo" },
+		]);
+		assert.equal(step.stopReason, "toolUse");
+		const ledger = coord["ledgers"].get(sessionId)!;
+		await ledger.inFlightPrompt;
+		assert.equal(ledger.hostMcpAnnouncementIds.size, 0);
+		assert.deepEqual([...ledger.nonHostToolCallIds], ["bg"]);
+		assert.ok(coord["backgroundTasks"].has(ledger.agySessionId, "bg"));
+		for (const status of ["cancelled", "canceled", "completed"]) {
+			coord["handleSessionUpdate"]({
+				sessionId: ledger.agySessionId,
+				update: {
+					sessionUpdate: "tool_call_update", toolCallId: "bg", status,
+					rawInput: { ToolName: "mcp_pi_tools_todo" },
+				},
+			});
+			assert.equal(coord["backgroundTasks"].has(ledger.agySessionId, "bg"), status !== "completed", status);
+			assert.equal(ledger.nonHostToolCallIds.has("bg"), status !== "completed", status);
+		}
+	});
+
+	it("显式取消清空后台任务与两类调用身份，下一轮可复用 ID", async (t) => {
+		const { coord, sessionId, prompts, run } = setupToolEvents(t);
+		const step = await run("PERM_DIRECT_PI_TOOLS");
+		assert.equal(step.stopReason, "toolUse");
+		const ledger = coord["ledgers"].get(sessionId)!;
+		// 在真实 MCP 请求挂起期间注入并发调用，确保取消发生在 prompt 结算之前。
+		const emit = (update: AcpSessionUpdatePayload) =>
+			coord["handleSessionUpdate"]({ sessionId: ledger.agySessionId, update });
+		emit({
+			sessionUpdate: "tool_call", toolCallId: "bg", name: "run_command",
+			rawInput: { CommandLine: "watch", IsDaemon: true },
+		});
+		emit({ sessionUpdate: "tool_call", toolCallId: "implicit", name: "read_file" });
+		emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "next" } });
+		assert.deepEqual([...ledger.nonHostToolCallIds], ["bg", "implicit"]);
+		assert.ok(coord["backgroundTasks"].has(ledger.agySessionId, "bg"));
+		emit({ sessionUpdate: "tool_call", toolCallId: "host", name: "mcp_pi_tools_todo" });
+		emit({ sessionUpdate: "tool_call", toolCallId: "external", name: "mcp_github_todo" });
+		assert.ok(ledger.hostMcpAnnouncementIds.has("host"));
+		assert.ok(ledger.nonHostToolCallIds.has("external"));
+		coord.cancelActiveTurnForPiSession(sessionId);
+		assert.equal(ledger.hostMcpAnnouncementIds.size, 0);
+		assert.equal(ledger.nonHostToolCallIds.size, 0);
+		assert.equal(coord["backgroundTasks"].has(ledger.agySessionId, "bg"), false);
+		// 取消后、旧 prompt 结算前到达的迟到公告不得重新写入身份集合污染下一轮。
+		emit({ sessionUpdate: "tool_call", toolCallId: "late-host", name: "mcp_pi_tools_todo" });
+		emit({ sessionUpdate: "tool_call", toolCallId: "late-external", name: "mcp_github_todo" });
+		assert.equal(ledger.hostMcpAnnouncementIds.size, 0);
+		assert.equal(ledger.nonHostToolCallIds.size, 0);
+
+		const next = await run([
+			{ toolCall: { toolCallId: "host", title: "After cancel" } },
+			{ toolCall: { toolCallId: "late-host", title: "Late host reused" } },
+			{ toolCall: { toolCallId: "external", name: "mcp_pi_tools_todo" } },
+			{ toolCall: { toolCallId: "late-external", name: "mcp_pi_tools_todo" } },
+			{ toolCall: { toolCallId: "bg", name: "mcp_pi_tools_todo" } },
+		]);
+		assert.equal(next.stopReason, "stop");
+		assert.equal(coord["ledgers"].get(sessionId), ledger);
+		assert.deepEqual(prompts, ["授权确认：After cancel", "授权确认：Late host reused"]);
+	});
+
+	for (const [label, name, input, expectedName] of [
+		["带 name", "call_mcp_tool", { ServerName: "pi_tools", ToolName: "Agent" }, "Agent"],
+		["省略 name", undefined, { ServerName: "pi_tools", ToolName: "Agent" }, "Agent"],
+		["仅带宿主前缀", undefined, { ToolName: "mcp_pi_tools_Agent" }, "mcp_pi_tools_Agent"],
+		["明确包装调用允许通用名称", "call_mcp_tool", { Name: "mcp_pi_tools_Agent" }, "mcp_pi_tools_Agent"],
+		["直接调用的业务参数含 ServerName", "mcp_pi_tools_todo", { ServerName: "github" }, "mcp_pi_tools_todo"],
+		["空白别名回退", "call_mcp_tool", {
+			server_name: " ", serverName: "", ServerName: " pi_tools ",
+			tool_name: "", toolName: " ", ToolName: "", name: " ", Name: " Agent ",
+		}, "Agent"],
+	] as const) {
+		it(`hybrid 下 PascalCase 调用（${label}）自动放行并即时配对宿主公告`, { timeout: 15_000 }, async (t) => {
+			const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-pascal-mcp-"));
+			const cfg: BridgeConfig = {
+				...DEFAULT_BRIDGE_CONFIG,
+				toolMode: "hybrid",
+				agyBin: writePermissionAndModeMockAgy(tmpRoot),
+				geminiDir: path.join(tmpRoot, ".gemini"),
+			};
+			const coord = new TurnCoordinator(
+				createStubPiApi(),
+				new AcpProcessManager(),
+				new AgyTurnMirrorBroker(),
+				cfg,
+			);
+			const bridge = coord["httpMcpBridge"];
+			const record = t.mock.method(bridge, "recordAcpToolAnnouncement");
+			const consume = t.mock.method(
+				bridge as unknown as { consumeMatchingAnnouncement(name: string, sessionId?: string): boolean },
+				"consumeMatchingAnnouncement",
+			);
+			const sessionId = "pi-sess-pascal";
+			coord.setActiveContext({
+				cwd: tmpRoot,
+				hasUI: false,
+				isProjectTrusted: () => false,
+				sessionManager: { getSessionId: () => sessionId },
+			} as unknown as ExtensionContext);
+			const direct = name === "mcp_pi_tools_todo";
+			const mcpName = direct ? "todo" : "Agent";
+			const tools = [{
+				name: mcpName,
+				description: "Run a task",
+				parameters: { type: "object", properties: { [direct ? "ServerName" : "task"]: { type: "string" } } },
+			}];
+			const args = direct ? input : { task: "review" };
+			const rawInput = direct ? input : { ...input, Arguments: args };
+			const user: UserMessage = {
+				role: "user",
+				content: `PERM_LAZY_PASCAL:${JSON.stringify({ name, rawInput, mcpName })}`,
+				timestamp: 1,
+			};
+			try {
+				const step = await coord
+					.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [user] }), { sessionId })
+					.result();
+				assert.equal(step.stopReason, "toolUse");
+				const calls = step.content.filter((c): c is ToolCall => c.type === "toolCall");
+				assert.deepEqual(calls.map((c) => c.name), [mcpName]);
+				assert.deepEqual(calls[0].arguments, args);
+				assert.deepEqual(record.mock.calls.map((c) => c.arguments[1]), [expectedName]);
+				// 必须直接消费公告，不能依赖 450ms 超时兜底放行。
+				assert.deepEqual(consume.mock.calls.map((c) => c.result), [true]);
+				const result: ToolResultMessage = {
+					role: "toolResult",
+					toolCallId: calls[0].id,
+					toolName: mcpName,
+					content: [{ type: "text", text: "DONE" }],
+					isError: false,
+					timestamp: 2,
+				};
+				const end = await coord
+					.streamSimple(TEST_MODEL, normalizeContext({ tools, messages: [user, step, result] }), { sessionId })
+					.result();
+				assert.equal(end.stopReason, "stop");
+				assert.equal(end.content.find((c) => c.type === "text")?.text, `${mcpName}:DONE`);
+			} finally {
+				await coord.dispose();
+				fs.rmSync(tmpRoot, { recursive: true, force: true });
+			}
+		});
+	}
+
 	it("autoApproveHostMcpTools 默认开启时自动放行 pi_tools 请求，但仍保留原生命令与外部 MCP 弹窗", async () => {
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-host-mcp-perm-"));
 		const binPath = writePermissionAndModeMockAgy(tmpRoot);
@@ -8904,15 +9277,48 @@ describe("宿主 pi_tools MCP 自动放行、启动参数透传与 auto 执行�
 				"COLLIDE_ALLOWED",
 			);
 
-			const afterExt = await runMirrorTurn("PERM_EXTERNAL_MCP", afterCollide.nextMsgs);
-			assert.equal(afterExt.finalMsg.content.find((c) => c.type === "text")?.text, "EXT_ALLOWED");
-
 			assert.deepEqual(promptRecords, [
 				"授权确认：Run echo mcp_pi_tools_todo",
 				"授权确认：Run echo mcp_pi_tools_todo",
 				"授权确认：MCP Tool todo",
-				"授权确认：MCP Tool get_issue",
 			]);
+
+			let afterExt = afterCollide;
+			for (const call of [
+				{
+					toolCallId: "tc-ext-pascal", name: "call_mcp_tool", title: "MCP Tool todo",
+					rawInput: { ServerName: "github", ToolName: "mcp_pi_tools_todo", Arguments: { action: "list" } },
+				},
+				{
+					toolCallId: "tc-ext-nameless", title: "MCP Tool todo",
+					rawInput: { ServerName: "github", ToolName: "todo", Arguments: { action: "list" } },
+				},
+				{
+					toolCallId: "tc-conflict", name: "call_mcp_tool", title: "MCP Tool todo",
+					rawInput: { server_name: "pi_tools", ServerName: "github", ToolName: "todo" },
+					permission: { toolCallId: "perm-conflict" },
+				},
+				{
+					toolCallId: "tc-business-name", title: "Create task",
+					rawInput: { Name: "mcp_pi_tools_todo" },
+					permission: { toolCallId: "perm-business-name" },
+				},
+				{
+					toolCallId: "tc-omitted-server", name: "call_mcp_tool", title: "MCP Tool todo",
+					rawInput: { ServerName: "github", ToolName: "mcp_pi_tools_todo" },
+					permission: { rawInput: { ToolName: "mcp_pi_tools_todo" } },
+				},
+				{
+					toolCallId: "tc-ext-mcp-1", name: "call_mcp_tool", title: "MCP Tool get_issue",
+					rawInput: { server_name: "github", tool_name: "get_issue", arguments: { id: 2 } },
+				},
+			]) {
+				const before = promptRecords.length;
+				afterExt = await runMirrorTurn(`PERM_EXTERNAL_MCP:${JSON.stringify(call)}`, afterExt.nextMsgs);
+				assert.deepEqual(promptRecords.slice(before), [`授权确认：${call.title}`], call.toolCallId);
+				assert.equal(afterExt.finalMsg.content.find((c) => c.type === "text")?.text, "EXT_ALLOWED");
+			}
+			const promptsBeforeAlias = promptRecords.length;
 
 			// 4b. 验证超长工具短别名与连字符 optionId ("allow-once") 自动放行
 			const longToolName =
@@ -8939,7 +9345,7 @@ describe("宿主 pi_tools MCP 自动放行、启动参数透传与 auto 执行�
 				)
 				.result();
 			assert.equal(aliasRes.content.find((c) => c.type === "text")?.text, "ALIAS_OK");
-			assert.equal(promptRecords.length, 4, "长别名与 allow-once 自动放行不应弹出额外选择框");
+			assert.equal(promptRecords.length, promptsBeforeAlias, "长别名与 allow-once 自动放行不应弹出额外选择框");
 
 			// 5. 显式关闭 autoApproveHostMcpTools 后，交互模式下 pi_tools 应弹窗确认，无 UI 模式应报错
 			coord.setConfig({ ...cfg, autoApproveHostMcpTools: false });
